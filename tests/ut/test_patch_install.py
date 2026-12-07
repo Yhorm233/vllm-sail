@@ -135,6 +135,18 @@ def test_patches_actually_land(installed_patches) -> None:
 
 
 @pytest.mark.requires_runtime
+def test_mega_gate_uses_upstream_wrapper(installed_patches) -> None:
+    """MegaGate routing must use the upstream wrapper without a SAIL override."""
+    from vllm.utils import deep_gemm
+
+    assert deep_gemm.bf16_mega_gate.__module__ == "vllm.utils.deep_gemm"
+    assert not any(
+        record.target == "vllm.utils.deep_gemm.bf16_mega_gate"
+        for record in installed_patches
+    )
+
+
+@pytest.mark.requires_runtime
 def test_auto_numa_binding_is_disabled(installed_patches) -> None:
     from vllm.utils import numa_utils
 

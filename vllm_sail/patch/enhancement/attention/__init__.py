@@ -18,6 +18,10 @@ Import order notes:
 * ``dsv41_kv_record`` patches a module-level helper of
   ``vllm.models.deepseek_v41.attention`` consumed at layer ``__init__`` time
   only, so it is order-independent with respect to the other patches here.
+* ``dsv41_swa_mxfp8_insert`` / ``dsv41_kv_insert_mxfp8`` replace the 584B
+  writes of the fused V4.1 insert ops with the 528B MXFP8 Triton writer; they
+  only fire when ``kv_mxfp8`` is set and the SWA cache is a 528B record, so
+  they must load after ``dsv41_kv_record`` (which decides ``kv_mxfp8``).
 """
 
 from vllm_sail.patch.enhancement.attention import (
@@ -46,4 +50,6 @@ from vllm_sail.patch.enhancement.attention import (
     sparse_attn_indexer_kpool,  # noqa: F401
     triton_decode_attention,  # noqa: F401
     dsv41_kv_record,  # noqa: F401
+    dsv41_swa_mxfp8_insert,  # noqa: F401 (needs the kv_mxfp8 decision above)
+    dsv41_kv_insert_mxfp8,  # noqa: F401 (same 528B write side)
 )

@@ -82,6 +82,16 @@ def indexer_k_norm_rope_store(
 def rope_quant_insert(latent, positions, cos_sin_cache, kv_cache, slot_mapping,
                       compress_ratio, fp8_scale=None):
     implementation = _store
+    # PPU MODIFICATION: begin
+    # Integer cache encoding is independent of the checkpoint W8A8 switch and must precede the FP writer.
+    if current_platform.is_ppu() and getattr(kv_cache, "dtype", None) == torch.int8:
+        from vllm_sail.models.deepseek_v41.ops.latent_store import rope_quant_insert_int
+
+        return rope_quant_insert_int(
+            latent, positions, cos_sin_cache, kv_cache, slot_mapping,
+            compress_ratio, int4=kv_cache.shape[-1] == 288,
+        )
+    # PPU MODIFICATION: end
     if _uses_int8():
         from vllm_sail.models.deepseek_v41.ops.latent_store import rope_quant_insert as ppu_store
 
@@ -96,9 +106,41 @@ def rope_quant_insert(latent, positions, cos_sin_cache, kv_cache, slot_mapping,
 )
 def dequantize_and_gather_k_cache(out, k_cache, seq_lens, gather_lens, block_table,
                                 block_size, offset, use_fnuz=False, max_gather_len=None):
+    # PPU MODIFICATION: begin
+    if current_platform.is_ppu() and k_cache.dtype == torch.int8:
+        if use_fnuz:
+            raise ValueError("direct INT KV does not support FNUZ decoding")
+        from vllm_sail.models.deepseek_v41.ops.cache_gather import register_ops
+
+        register_ops()
+        return torch.ops.vllm.ppu_deepseek_v41_int_dequant_gather(
+            out, k_cache, seq_lens, gather_lens, block_table, block_size, offset,
+        )
+    # PPU MODIFICATION: end
     if _uses_int8():
-        if use_fnuz or k_cache.dtype != torch.uint8 or k_cache.shape[-1] != 584:
-            raise ValueError("PPU V4.1 INT8 gather supports only the 584-byte OCP main cache")
+        # The INT8 build only ever *writes* the 584B V4 record on its own; the
+        # 528B/288B V4.1 records appear when the fused norm-rope path opts into
+        # them (VLLM_SAIL_PPU_KV_MXFP8), and their gather kernels live in the
+        # shared software gather, so route by record width instead of refusing.
+        record_bytes = k_cache.shape[-1] if k_cache.dim() == 3 else None
+        if not use_fnuz and k_cache.dtype == torch.uint8 and record_bytes in (528, 288):
+            from vllm_sail.models.deepseek_v41.ops.cache_gather import register_ops
+
+            register_ops()
+            operation = (
+                torch.ops.vllm.ppu_deepseek_v41_mxfp8_dequant_gather
+                if record_bytes == 528
+                else torch.ops.vllm.ppu_deepseek_v41_nvfp4_dequant_gather
+            )
+            return operation(
+                out, k_cache, seq_lens, gather_lens, block_table, block_size, offset,
+            )
+        if use_fnuz or k_cache.dtype != torch.uint8 or record_bytes != 584:
+            raise ValueError(
+                "PPU V4.1 INT8 gather supports the 584-byte OCP main cache and "
+                f"the 528/288-byte V4.1 records, got dtype={k_cache.dtype} "
+                f"width={record_bytes} use_fnuz={use_fnuz}"
+            )
         return torch.ops.vllm.ppu_deepseek_v4_dequant_gather(
             out, k_cache, seq_lens, gather_lens, block_table, block_size, offset,
         )
