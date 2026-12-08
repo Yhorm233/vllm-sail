@@ -408,7 +408,7 @@ def test_manual_detection_accepts_unapproved_environment(tmp_path, monkeypatch):
         for s in workflow["jobs"]["detect-ops-changes"]["steps"]
         if s.get("id") == "detect"
     )
-    script = step["run"].removeprefix("python - <<'PY'\n").removesuffix("PY\n")
+    script = step["run"].removeprefix("python3 - <<'PY'\n").removesuffix("PY\n")
     image = "registry/image@sha256:" + "a" * 64
     ops_image = "registry/ops@sha256:" + "b" * 64
     output = tmp_path / "github-output"
@@ -470,6 +470,7 @@ def test_manual_workflow_does_not_change_pr_gate():
         jobs["ops-build"]["container"]["image"]
         == "${{ needs.detect-ops-changes.outputs.build_image }}"
     )
+    assert jobs["ops-build"]["runs-on"] == "sail-cluster"
     assert (
         jobs["ops-build"]["env"]["VLLM_SAIL_BUILD_IMAGE"]
         == jobs["ops-build"]["container"]["image"]
@@ -664,6 +665,7 @@ def test_cpu_dependencies_use_explicit_test_index(job_id, override, tmp_path):
     job = workflow["jobs"][job_id]
     step = next(s for s in job["steps"] if "pip install" in s.get("run", ""))
     index = override or workflow["env"]["SAIL_PIP_INDEX_URL"]
+    python = "python3" if job_id == "ops-summary" else "python"
     # Run the actual YAML shell; intercept only the Python boundary to avoid network installs.
     result = subprocess.run(
         [
@@ -673,7 +675,7 @@ def test_cpu_dependencies_use_explicit_test_index(job_id, override, tmp_path):
             "-euo",
             "pipefail",
             "-c",
-            "python() { printf '%s\\n' \"$*\"; }\n" + step["run"],
+            python + "() { printf '%s\\n' \"$*\"; }\n" + step["run"],
         ],
         env={
             "PATH": os.defpath,
@@ -691,6 +693,7 @@ def test_cpu_dependencies_use_explicit_test_index(job_id, override, tmp_path):
         "-m",
         "pip",
         "install",
+        *(["--break-system-packages"] if job_id == "ops-summary" else []),
         "--index-url",
         index,
         "-r",

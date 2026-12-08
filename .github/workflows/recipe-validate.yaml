@@ -10,7 +10,6 @@ on:
       - "**/*.yml"
       - "tests/ppu/**"
       - "tests/e2e/models/**"
-      - "scripts/ci/ppu_e2e_models.json"
       - "scripts/ci/ppu_recipe.py"
       - "tests/ut/test_ppu_recipe.py"
 
@@ -24,7 +23,12 @@ concurrency:
 jobs:
   validate:
     name: Recipe validate & command diff
-    runs-on: ubuntu-latest
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -32,12 +36,35 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Install PyYAML
-        run: python -m pip install --no-cache-dir PyYAML
+        run: |
+          set -euo pipefail
+          if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
+            if python3 -m pip --version >/dev/null 2>&1; then
+              elevate=()
+              if (( EUID != 0 )); then elevate=(/usr/bin/sudo -n -H); fi
+              (cd / && "${elevate[@]}" python3 -m pip install --quiet --no-cache-dir --break-system-packages PyYAML==6.0.3)
+            else
+              apt_prefix=()
+              if (( EUID != 0 )); then apt_prefix=(/usr/bin/sudo -n); fi
+              (
+                cd / &&
+                (
+                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq ||
+                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq
+                ) &&
+                (
+                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml ||
+                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml
+                )
+              )
+            fi
+          fi
+          python3 -I -c 'import yaml'
 
       - name: Validate PPU recipes, matrix doc, and render Resolved Command Diff
         env:
@@ -51,15 +78,16 @@ jobs:
             --only-when-changed \
             --include-signoff-hint >> "$GITHUB_STEP_SUMMARY"
 
-          changed_model_paths="$(git diff --name-only "${BASE_SHA}...HEAD" -- \
-            tests/ppu/recipes tests/ppu/policy tests/e2e/models scripts/ci/ppu_e2e_models.json)"
+          repo_dir="$(realpath "$PWD")"
+          changed_model_paths="$(git -c safe.directory="$repo_dir" -C "$repo_dir" diff --name-only "${BASE_SHA}...HEAD" -- \
+            tests/ppu/recipes tests/ppu/policy tests/e2e/models)"
           if [ -n "$changed_model_paths" ]; then
             echo "::notice title=Model Recipe Sign-off Checklist::Model recipe/policy/E2E paths changed. Complete the 3-item Model Recipe Sign-off checklist in .github/pull_request_template.md (see tests/ppu/AUTHORING.md)."
             if ! grep -qE '^tests/ppu/(recipes|policy)/' <<< "$changed_model_paths"; then
               {
                 echo "### Model Recipe Sign-off Reminder"
                 echo ""
-                echo "Legacy model paths changed without \`tests/ppu/\` updates. Complete the 3-item Model Recipe Sign-off checklist in \`.github/pull_request_template.md\` and see \`tests/ppu/AUTHORING.md\`."
+                echo "Model E2E paths changed without \`tests/ppu/\` updates. Complete the 3-item Model Recipe Sign-off checklist in \`.github/pull_request_template.md\` and see \`tests/ppu/AUTHORING.md\`."
               } >> "$GITHUB_STEP_SUMMARY"
             fi
           fi

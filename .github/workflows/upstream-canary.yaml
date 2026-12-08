@@ -2,8 +2,8 @@ name: Upstream post-merge compatibility
 
 on:
   schedule:
-    # Gear 1: post-merge probe every 5h (4-6h window, off-round minute).
-    - cron: "23 */5 * * *"
+    # Gear 1: daily fallback post-merge probe (06:30 CST / 22:30 UTC).
+    - cron: "30 22 * * *"
     # Gear 2: daily 1x small-step pin bump.
     - cron: "41 1 * * *"
   workflow_dispatch:
@@ -44,13 +44,22 @@ permissions:
   actions: read
 
 concurrency:
-  group: upstream-post-merge-state
+  group: >-
+    ${{ (github.event_name == 'schedule' && vars.PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED == 'true') &&
+    format('upstream-post-merge-disabled-schedule-{0}', github.run_id) ||
+    'upstream-post-merge-state' }}
   cancel-in-progress: false
 
 jobs:
   route:
     name: Poll upstream & select gear
-    runs-on: ubuntu-latest
+    if: ${{ github.event_name != 'schedule' || vars.PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED != 'true' }}
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 15
     outputs:
       selected_gear: ${{ steps.route.outputs.selected_gear }}
@@ -436,7 +445,7 @@ jobs:
         ((needs.route.outputs.run_cpu == 'true' || needs.route.outputs.run_ppu == 'true') &&
          needs.build.result != 'success' && needs.build.result != 'skipped')
       )
-    runs-on: ubuntu-24.04
+    runs-on: sail-cluster
     timeout-minutes: 60
     outputs:
       has_cpu_artifact: ${{ steps.cpu_meta.outputs.has_cpu_artifact }}
@@ -445,6 +454,8 @@ jobs:
       image: download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80
     env:
       SAIL_PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/
+      MAX_JOBS: "16"
+      CARGO_BUILD_JOBS: "16"
       TARGET_SHA: ${{ needs.route.outputs.target_sha }}
       LAST_GREEN_SHA: ${{ needs.route.outputs.last_green_sha }}
       FALLBACK_GREEN_SHAS: ${{ needs.route.outputs.fallback_green_shas || '' }}
@@ -544,11 +555,6 @@ jobs:
             --sail-commit "${GITHUB_SHA}" \
             --vllm-commit "${TARGET_SHA}" >/dev/null
 
-          python3 -m pip install -q --no-deps --force-reinstall \
-            /tmp/post-merge-wheels/vllm/*.whl \
-            /tmp/post-merge-wheels/vllm-sail/*.whl
-          python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r requirements/dev.txt
-
           baseline_arg=()
           if [[ -f /tmp/post-merge-route/cursor.json ]]; then
             cp /tmp/post-merge-route/cursor.json /tmp/post-merge-cpu/prev-baseline.json
@@ -556,16 +562,53 @@ jobs:
           fi
 
           set +e
-          python3 scripts/ci/ppu_upstream_post_merge.py cpu-check \
+          python3 scripts/ci/ppu_upstream_post_merge.py install-cpu-deps \
             --vllm-src /tmp/vllm-src \
             --sail-root "$PWD" \
-            --target-sha "${TARGET_SHA}" \
-            "${baseline_arg[@]}" \
+            --pip-index-url "${SAIL_PIP_INDEX_URL}" \
             --output-json /tmp/post-merge-cpu/cpu-result.json
           rc=$?
+          if [[ "$rc" -eq 0 ]]; then
+            python3 -m pip install -q --no-deps --force-reinstall \
+              /tmp/post-merge-wheels/vllm/*.whl \
+              /tmp/post-merge-wheels/vllm-sail/*.whl
+            wheel_rc=$?
+            if [[ "$wheel_rc" -ne 0 ]]; then
+              python3 - <<'PY' || true
+          import json
+          from pathlib import Path
+          out = Path("/tmp/post-merge-cpu/cpu-result.json")
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_text(
+              json.dumps(
+                  {
+                      "is_public_plugin_interface": False,
+                      "stage": "wheel_build",
+                      "status": "infra_error",
+                      "target_signature": "none",
+                  },
+                  indent=2,
+                  sort_keys=True,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          PY
+              rc=2
+            fi
+          fi
+          if [[ "$rc" -eq 0 ]]; then
+            python3 scripts/ci/ppu_upstream_post_merge.py cpu-check \
+              --vllm-src /tmp/vllm-src \
+              --sail-root "$PWD" \
+              --target-sha "${TARGET_SHA}" \
+              "${baseline_arg[@]}" \
+              --output-json /tmp/post-merge-cpu/cpu-result.json
+            rc=$?
+          fi
           set -e
 
-          if [[ "$rc" -ne 0 && ( ( -n "${LAST_GREEN_SHA}" && "${LAST_GREEN_SHA}" != "${TARGET_SHA}" ) || -n "${FALLBACK_GREEN_SHAS}" ) ]]; then
+          if [[ "$rc" -ne 0 && "$rc" -ne 2 && -f /tmp/post-merge-cpu/cpu-result.json && ( ( -n "${LAST_GREEN_SHA}" && "${LAST_GREEN_SHA}" != "${TARGET_SHA}" ) || -n "${FALLBACK_GREEN_SHAS}" ) ]]; then
             python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r requirements/build.txt
             SAIL_ROOT="$PWD"
             export SAIL_ROOT
@@ -579,6 +622,7 @@ jobs:
               python3 "${SAIL_ROOT}/scripts/ci/ppu_upstream_post_merge.py" cpu-bisect-probe \
                 --vllm-repo /tmp/vllm-src \
                 --sail-root "${SAIL_ROOT}" \
+                --sail-wheels-dir /tmp/post-merge-wheels/vllm-sail \
                 --candidate-sha "${CANDIDATE_SHA}" \
                 --verified-pin-file "${SAIL_ROOT}/.github/vllm-main-verified.commit" \
                 "${base_arg[@]}" \
@@ -1096,7 +1140,7 @@ jobs:
       inputs.ops_image != '' &&
       needs.build.result == 'success' &&
       needs.cpu-fast-check.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 15
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
@@ -1199,7 +1243,7 @@ jobs:
     if: >-
       needs.route.outputs.selected_gear == 'daily_pin_bump' &&
       needs.route.outputs.target_sha != ''
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 15
     permissions:
       contents: write
@@ -1410,7 +1454,7 @@ jobs:
 
   publish-and-triage:
     name: Publish allowlisted summary & dual-track triage
-    if: always()
+    if: ${{ always() && (github.event_name != 'schedule' || vars.PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED != 'true') }}
     needs:
       - route
       - build
@@ -1422,7 +1466,12 @@ jobs:
       - rc-ops-select
       - rc-ops-tests
       - daily-pin-bump
-    runs-on: ubuntu-latest
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 15
     permissions:
       contents: read

@@ -40,7 +40,7 @@ concurrency:
 jobs:
   # This pipeline remains manual until both board types are qualified.
   detect-ops-changes:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 10
     outputs:
       build_image: ${{ steps.detect.outputs.build_image }}
@@ -59,7 +59,7 @@ jobs:
           OPS_IMAGE_OVERRIDE: ${{ inputs.ops_image }}
           VLLM_REF_OVERRIDE: ${{ inputs.vllm_ref }}
         run: |
-          python - <<'PY'
+          python3 - <<'PY'
           import json, os
           from pathlib import Path
           from scripts.ci.ppu_ops_select import (
@@ -85,7 +85,7 @@ jobs:
 
   ops-build:
     needs: detect-ops-changes
-    runs-on: 8-ppu-m890p
+    runs-on: sail-cluster
     timeout-minutes: 180
     container:
       image: ${{ needs.detect-ops-changes.outputs.build_image }}
@@ -136,7 +136,7 @@ jobs:
 
   select-ops-tests:
     needs: [detect-ops-changes, ops-build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 15
     outputs:
       mode: ${{ steps.select.outputs.mode }}
@@ -167,7 +167,7 @@ jobs:
           EXPECTED_VLLM_COMMIT: ${{ needs.detect-ops-changes.outputs.expected_vllm_commit }}
         run: |
           cp scripts/ci/ppu_ops_tests.json scripts/ci/ppu_ops_environment.json ops-selection/
-          python scripts/ci/ppu_ops_select.py select --repo . \
+          python3 scripts/ci/ppu_ops_select.py select --repo . \
             --config ops-selection/ppu_ops_tests.json --environment ops-selection/ppu_ops_environment.json \
             --changes ops-selection/changes.json --build-manifest ops-build-diagnostics/build-manifest.txt \
             --wheel-manifest ops-wheels/wheel-manifest.json --build-run-id "$GITHUB_RUN_ID" \

@@ -12,7 +12,12 @@ jobs:
       github.event.issue.pull_request &&
       github.event.comment.user.type == 'User' &&
       contains(github.event.comment.body, '/ci')
-    runs-on: ubuntu-slim
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 10
     permissions:
       contents: read

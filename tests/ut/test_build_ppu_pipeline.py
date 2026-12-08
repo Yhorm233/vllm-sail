@@ -68,6 +68,7 @@ def test_release_workflow_prepares_the_matrix_stack_before_building(release_work
     jobs = release_workflow["jobs"]
     prepare = jobs["prepare"]
     build = jobs["build-wheels"]
+    assert build["runs-on"] == "sail-cluster"
     for key in ("sdk_url", "pccl_url"):
         assert prepare["outputs"][key] == "${{ steps.plan.outputs." + key + " }}"
         assert build["env"][key.upper()] == "${{ needs.prepare.outputs." + key + " }}"
@@ -245,7 +246,7 @@ def test_build_script_caps_parallelism_to_avoid_oom() -> None:
     assert 'BUILD_JOBS="${BUILD_JOBS:-' in text
 
 
-def test_build_workflow_is_call_only_on_github_hosted_runner() -> None:
+def test_build_workflow_is_call_only_on_sail_cluster() -> None:
     import yaml
 
     text = WORKFLOW.read_text()
@@ -253,9 +254,7 @@ def test_build_workflow_is_call_only_on_github_hosted_runner() -> None:
     assert "workflow_dispatch:" not in text
     assert "pull_request:" not in text
     assert "push:" not in text
-    # The CUDA-free wheel build runs in its pinned container on a GitHub-hosted
-    # runner; scarce PPU runners are reserved for runtime validation.
-    assert "runs-on: ubuntu-24.04" in text
+    assert "runs-on: sail-cluster" in text
     assert "ppu-scheduler-action" not in text
     assert "contents: read" in text
 
@@ -479,7 +478,6 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
         "_ppu-upstream-reuse.yaml",
     }
     bare_metal_leaf_workflows = {
-        "_ppu-accuracy-tests.yaml",
         "_ppu-kernel-perf.yaml",
     }
     k8s_leaf_scripts = set()
@@ -846,16 +844,18 @@ def test_cpu_and_pin_ut_use_complementary_full_directory_selections():
     import yaml
 
     unit_tests = yaml.safe_load((WORKFLOW.parent / "ut.yaml").read_text())
-    assert set(unit_tests["jobs"]) == {"cpu-unit-tests"}
+    assert set(unit_tests["jobs"]) == {"cpu-unit-tests", "cpu-ut-gate"}
     cpu = unit_tests["jobs"]["cpu-unit-tests"]
     commands = [
-        shlex.split(step["run"])
+        shlex.split(step["run"].splitlines()[0].removesuffix(" <<'PY'"))
         for step in cpu["steps"]
         if "pytest" in step.get("run", "")
     ]
     assert len(commands) == 2
     narrowing = {"-m", "-k", "--deselect", "--ignore", "--ignore-glob"}
     for command in commands:
+        if command[:2] == ["python", "-"]:
+            command = ["python", *command[2:]]
         assert command[:7] == ["python", "-m", "pytest", "tests/ut", "-q", "-rs", "-m"]
         assert command[7] == (
             "not upstream_source and not requires_runtime and not ppu "

@@ -76,10 +76,18 @@ not establish that module imports, patch installation or device inference work.
 
 ### CI jobs
 
-The [CPU matrix](../../.github/workflows/ut.yaml) runs for PRs through an
-authorized `/ci run`, as well as pushes to `main` or `master` and manual dispatch.
-Opening or updating a PR does not start it. CPU UT runs independently of the
-PPU build, and both tiers contribute to the tested head's `PPU CI` status:
+The [CPU UT workflow](../../.github/workflows/ut.yaml) runs automatically on
+`pull_request` for PRs targeting `main` or `master` and on `push` to either
+branch. It also supports `workflow_dispatch`. The `CPU UT` check gates each PR
+on all four Python versions (3.10–3.13) passing on the PR merge ref; it does
+not wait for `/ci run`.
+
+An authorized [`/ci run`](../../.github/workflows/ppu-pr-ci.yaml) runs the PPU
+hardware lanes on the PR head and reports a separate `PPU CI` status. For PRs
+targeting `main` or `master`, `/ci run` skips the duplicate `CPU UT` job; PRs
+targeting other branches (such as release branches) still run `CPU UT` inside
+`/ci run`. It skips the PPU stages when changes do not affect PPU runtime,
+builds or recipes.
 
 | Job | Environment and checks | Failure handling |
 | --- | --- | --- |
@@ -110,16 +118,12 @@ jobs runs PPU inference or `tests/e2e`.
 The PR recipe job runs every model policy with a `fast_sanity` tier by default.
 PRs on pre-Recipe branches run the legacy Qwen smoke, which is also available
 through the manual PPU debug workflow.
-The registered accuracy nightly runs `model_sanity` (including GSM8K and
-micro-E2E). When recipes are enabled, scheduled Nightly skips the legacy
-accuracy cases covered by recipes. Other cases still run on the legacy lane.
-With recipes disabled, the full legacy matrix runs; manual legacy case
-selection is unchanged.
-Each replacement is declared in the model policy's `replaces_legacy_cases`
-list and requires a matching legacy accuracy case and a `model_sanity` tier.
-See [PPU Recipe CI Matrix](../../tests/ppu/README.md) for the generated table
-of active PR `fast_sanity`, Nightly `model_sanity`, and remaining legacy
-Nightly configurations.
+Nightly runs Recipe `model_sanity` (GSM8K and micro-E2E). Set
+`PPU_RECIPE_PUBLIC_ENABLED=true`; there is no fallback when Recipe CI is disabled.
+Leave `models` blank or use `recipe:all` for all runnable policies, or select a
+subset with `recipe:<slug1,slug2>`. The optional `light_perf:deepseek-v4.1-flash`
+lane requires wheels from the same run. See the [Recipe CI matrix](../../tests/ppu/README.md)
+for PR and Nightly policy coverage.
 
 The runner administrator must
 set `PPU_CI_PRIVATE_RESULTS_ROOT` in the runner service environment on every

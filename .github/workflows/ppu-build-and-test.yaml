@@ -91,7 +91,12 @@ jobs:
       github.event.label.name == 'ci-preview')) &&
       !github.event.pull_request.draft &&
       contains(github.event.pull_request.labels.*.name, 'ci-preview'))) }}
-    runs-on: ubuntu-latest
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 10
     env:
       GIT_CONFIG_NOSYSTEM: "1"
@@ -294,10 +299,36 @@ jobs:
           py_bin="python3"
           if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
             venv_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pyyaml-venv.XXXXXX")"
-            python3 -m venv "$venv_dir"
-            "$venv_dir/bin/pip" install --quiet --no-cache-dir PyYAML
-            py_bin="$venv_dir/bin/python"
+            if python3 -m venv "$venv_dir" &&
+               "$venv_dir/bin/pip" install --quiet --no-cache-dir PyYAML==6.0.3; then
+              py_bin="$venv_dir/bin/python"
+            elif python3 -m pip --version >/dev/null 2>&1; then
+              # -I ignores user site-packages. Install into the system interpreter,
+              # outside both checkouts, when the runner cannot bootstrap a venv.
+              elevate=()
+              if (( EUID != 0 )); then elevate=(/usr/bin/sudo -n -H); fi
+              (cd / && "${elevate[@]}" python3 -m pip install --quiet --break-system-packages --no-cache-dir PyYAML==6.0.3)
+            else
+              apt_prefix=()
+              if (( EUID != 0 )); then apt_prefix=(/usr/bin/sudo -n); fi
+              (
+                cd / &&
+                (
+                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq ||
+                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq
+                ) &&
+                (
+                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml ||
+                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml
+                )
+              )
+            fi
           fi
+          "$py_bin" -I -c 'import yaml'
           matrix_line="$(PYTHONDONTWRITEBYTECODE=1 "$py_bin" -I -B "${trusted_select}" --recipes "" fast_sanity --hardware all --repo-root "${source_dir}" ${extra_args[@]+"${extra_args[@]}"})"
           if [[ "$matrix_line" == *$'\n'* || ! "$matrix_line" =~ ^recipe_matrix=\{\"include\":\[.*\]\}$ ]]; then
             echo "Invalid recipe_matrix output from selector" >&2
@@ -501,7 +532,12 @@ jobs:
       github.event.label.name == 'ci-preview')) &&
       !github.event.pull_request.draft &&
       contains(github.event.pull_request.labels.*.name, 'ci-preview'))) }}
-    runs-on: ubuntu-latest
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 5
     steps:
       - name: Require every PPU stage to succeed

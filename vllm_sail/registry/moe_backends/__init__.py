@@ -29,14 +29,6 @@ _ORACLE_ALIAS_CONSUMERS = {
             "vllm.model_executor.layers.quantization.online.fp8",
             "vllm.model_executor.layers.quantization.quark.quark_moe",
         ),
-        "convert_to_fp8_moe_kernel_format": (
-            "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_fp8",
-            "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_mxfp8",
-            "vllm.model_executor.layers.quantization.fp8",
-            "vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp8_moe",
-            "vllm.model_executor.layers.quantization.modelopt",
-            "vllm.model_executor.layers.quantization.quark.quark_moe",
-        ),
         "make_fp8_moe_quant_config": (
             "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_fp8",
             "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_mxfp8",
@@ -110,6 +102,7 @@ _ORACLE_ALIAS_CONSUMERS = {
             "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_wna16",
             "vllm.model_executor.layers.quantization.modelopt",
             "vllm.model_executor.layers.quantization.moe_wna16",
+            "vllm.model_executor.layers.quantization.online.int4",
             "vllm.model_executor.layers.quantization.quark.quark_moe",
         ),
         "make_wna16_moe_kernel": (
@@ -118,6 +111,7 @@ _ORACLE_ALIAS_CONSUMERS = {
             "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_wna16",
             "vllm.model_executor.layers.quantization.modelopt",
             "vllm.model_executor.layers.quantization.moe_wna16",
+            "vllm.model_executor.layers.quantization.online.int4",
             "vllm.model_executor.layers.quantization.quark.quark_moe",
         ),
         "convert_to_wna16_moe_kernel_format": (
@@ -126,6 +120,7 @@ _ORACLE_ALIAS_CONSUMERS = {
             "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_wna16",
             "vllm.model_executor.layers.quantization.modelopt",
             "vllm.model_executor.layers.quantization.moe_wna16",
+            "vllm.model_executor.layers.quantization.online.int4",
             "vllm.model_executor.layers.quantization.quark.quark_moe",
         ),
     },

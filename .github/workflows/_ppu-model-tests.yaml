@@ -36,7 +36,12 @@ concurrency:
 jobs:
   prepare:
     name: Resolve model matrix
-    runs-on: ubuntu-latest
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 10
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
