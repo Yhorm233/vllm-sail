@@ -20,8 +20,11 @@ from __future__ import annotations
 import ast
 import importlib
 import importlib.util
+import json
+import os
 import pathlib
 import py_compile
+import subprocess
 import sys
 import types
 from enum import Enum
@@ -2770,3 +2773,85 @@ def test_glm_real_decoder_keeps_mtp_topk_layout_and_unsummed_residual(
     expected = hidden * (2 if is_mtp else 3) + 3
     assert torch.equal(result, expected) and residual is hidden
     assert post is None and comb is None
+
+
+@pytest.mark.parametrize("has_extra", [False, True])
+def test_step5_soft_fp8_imports_with_triton_placeholder_and_real_libdevice(
+    tmp_path: pathlib.Path, has_extra: bool
+) -> None:
+    """soft_fp8 must import when tl is a placeholder without tl.extra."""
+    fake_site = tmp_path / "fake_site"
+    fake_site.mkdir()
+
+    (fake_site / "torch.py").write_text(
+        "class dtype: pass\nfloat16 = 'fp16'\nfloat8_e4m3fn = 'fp8'\n",
+        encoding="utf-8",
+    )
+
+    vllm_pkg = fake_site / "vllm"
+    for sub in (
+        vllm_pkg,
+        vllm_pkg / "models",
+        vllm_pkg / "models" / "step5",
+        vllm_pkg / "models" / "step5" / "common",
+        vllm_pkg / "models" / "step5" / "common" / "ops",
+    ):
+        sub.mkdir()
+        (sub / "__init__.py").write_text("", encoding="utf-8")
+
+    (vllm_pkg / "platforms.py").write_text(
+        "current_platform = object()\n", encoding="utf-8"
+    )
+    (vllm_pkg / "models" / "step5" / "common" / "ops" / "indexer_norm_rope.py").write_text(
+        "def _layer_norm_stats(*a, **kw): pass\ndef _rms_norm_variance(*a, **kw): pass\n",
+        encoding="utf-8",
+    )
+    (vllm_pkg / "models" / "step5" / "common" / "ops" / "summary_update.py").write_text(
+        "def _maximum(*a, **kw): pass\ndef _update_decode_values(*a, **kw): pass\n",
+        encoding="utf-8",
+    )
+
+    triton_utils_dir = vllm_pkg / "triton_utils"
+    triton_utils_dir.mkdir()
+    extra_block = (
+        "tl.extra = types.SimpleNamespace("
+        "cuda=types.SimpleNamespace(libdevice='REAL_CUDA_LIBDEVICE'))\n"
+        if has_extra
+        else ""
+    )
+    (triton_utils_dir / "__init__.py").write_text(
+        "import types\n"
+        "tl = types.ModuleType('triton.language')\n"
+        f"{extra_block}"
+        "tldevice = 'PLACEHOLDER_TLDEVICE'\n"
+        "def _jit(*args, **kwargs):\n"
+        "    if args and callable(args[0]):\n"
+        "        return args[0]\n"
+        "    return lambda fn: fn\n"
+        "triton = types.SimpleNamespace(jit=_jit)\n",
+        encoding="utf-8",
+    )
+
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+    check_code = (
+        "import json\n"
+        "from vllm_sail.models.step5.ops import soft_fp8\n"
+        "print(json.dumps({'libdevice': soft_fp8.libdevice}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", check_code],
+        cwd=str(tmp_path),
+        env={
+            **{k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONPATH": f"{fake_site}{os.pathsep}{repo_root}",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    result = json.loads(proc.stdout)
+    expected_libdevice = (
+        "REAL_CUDA_LIBDEVICE" if has_extra else "PLACEHOLDER_TLDEVICE"
+    )
+    assert result == {"libdevice": expected_libdevice}

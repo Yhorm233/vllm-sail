@@ -1,5 +1,5 @@
 self-hosted-runner:
-  labels: [8-ppu-m890p, sail-cluster]
+  labels: [sail-cluster]
 
 # actionlint 1.7.12 does not yet recognize these GitHub Actions keys.
 # Scope the exceptions to the workflows that need them; their values are

@@ -2131,6 +2131,7 @@ def test_recipe_workflows_follow_security_and_shell_contracts() -> None:
     [
         ("model_sanity", True),
         ("fast_sanity", False),
+        ("light_perf", False),
     ],
 )
 def test_recipe_evalscope_install_preserves_runtime_numpy(
@@ -2177,9 +2178,9 @@ def test_recipe_evalscope_install_preserves_runtime_numpy(
         capture_output=True,
         text=True,
     )
-    expected = ["torch===2.13.0"]
+    expected = ["torch===2.13.0", "numpy===1.26.4"]
     if expected_install:
-        expected.extend(["numpy===1.26.4", "pyarrow<26"])
+        expected.append("pyarrow<26")
     packages = ["vllm.whl", "sail.whl", "transformers==5.19.0"]
     if expected_install:
         packages.append("evalscope==1.14.1")

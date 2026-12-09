@@ -3475,3 +3475,176 @@ def test_skip_ppu_constants_synced_with_selector_neutral_companion_set():
     mod = module()
     assert mod.SKIP_PPU_FILES <= ppu_e2e_select.NEUTRAL_COMPANION_FILES
     assert set(mod.SKIP_PPU_PREFIXES) <= set(ppu_e2e_select.NEUTRAL_COMPANION_PREFIXES)
+
+
+@pytest.mark.parametrize("mode", ["validate", "report"])
+def test_cli_executor_modes_fall_back_to_env_when_event_file_missing(
+    tmp_path, github_output, mode
+):
+    control, gh, _ = executor_setup()
+    gh.routes.pop(("GET", ROOT, ()), None)
+    gh.add(
+        "GET",
+        ROOT + "/pulls/7",
+        {**PR, "base": {**PR["base"], "ref": "main"}},
+    )
+    env = {
+        **control.env,
+        "GITHUB_EVENT_PATH": str(tmp_path / "missing-event.json"),
+        "INPUTS_JSON": json.dumps(INPUTS),
+        "DEFAULT_BRANCH": "main",
+    }
+    assert module().main([mode], env=env, github=gh, sleep=lambda _: None) == 0
+    assert not any(call[1] == ROOT for call in gh.calls)
+    if mode == "validate":
+        outputs = dict(
+            line.split("=", 1) for line in github_output.read_text().splitlines()
+        )
+        assert outputs["run_cpu"] == "false"
+        assert outputs["pr_head_ref"] == "feature/ci"
+    else:
+        assert gh.writes(f"/statuses/{SHA}")[-1][2]["state"] == "success"
+
+
+def test_cli_validate_falls_back_to_api_default_branch_when_env_empty(tmp_path):
+    control, gh, _ = executor_setup()
+    env = {
+        **control.env,
+        "GITHUB_EVENT_PATH": str(tmp_path / "missing-event.json"),
+        "INPUTS_JSON": json.dumps(INPUTS),
+        "DEFAULT_BRANCH": "  ",
+    }
+    assert module().main(["validate"], env=env, github=gh, sleep=lambda _: None) == 0
+    assert any(call[1] == ROOT for call in gh.calls)
+
+
+@pytest.mark.parametrize("mode", ["command", "notify"])
+def test_cli_comment_and_notify_modes_fail_closed_without_event_file(tmp_path, mode):
+    env = {
+        **ENV,
+        "GITHUB_EVENT_PATH": str(tmp_path / "missing-event.json"),
+        "INPUTS_JSON": json.dumps(INPUTS),
+        "DEFAULT_BRANCH": "main",
+    }
+    with pytest.raises(FileNotFoundError):
+        module().main([mode], env=env, github=FakeGitHub(), sleep=lambda _: None)
+
+
+@pytest.mark.parametrize(
+    "inputs_json",
+    [None, "", "{bad", "[]", "null"],
+)
+def test_cli_validate_rejects_missing_or_invalid_inputs_json(tmp_path, inputs_json):
+    summary = tmp_path / "summary.txt"
+    env = {
+        **ENV,
+        "GITHUB_EVENT_PATH": str(tmp_path / "missing-event.json"),
+        "GITHUB_STEP_SUMMARY": str(summary),
+    }
+    if inputs_json is not None:
+        env["INPUTS_JSON"] = inputs_json
+    assert module().main(["validate"], env=env, github=FakeGitHub()) == 1
+    assert "validation failed" in summary.read_text().lower()
+
+
+def test_cli_validate_does_not_mask_corrupt_event_file_with_inputs_json(tmp_path):
+    event_path = tmp_path / "event.json"
+    event_path.write_text("{bad-json")
+    summary = tmp_path / "summary.txt"
+    env = {
+        **ENV,
+        "GITHUB_EVENT_PATH": str(event_path),
+        "GITHUB_STEP_SUMMARY": str(summary),
+        "INPUTS_JSON": json.dumps(INPUTS),
+    }
+    assert module().main(["validate"], env=env, github=FakeGitHub()) == 1
+    assert "validation failed" in summary.read_text().lower()
+
+
+def test_wheel_donors_main_uses_default_branch_env_when_event_missing(
+    tmp_path, github_output
+):
+    from scripts.ci import ppu_wheel_donors
+
+    gh = FakeGitHub()
+    gh.page(
+        f"/actions/workflows/{ppu_wheel_donors.NIGHTLY_WHEELS}/runs",
+        [],
+        "workflow_runs",
+        limit=1,
+        page_size=5,
+        branch="main",
+        event="schedule",
+        status="completed",
+    )
+    gh.page(RUNS, [], "workflow_runs", event="workflow_dispatch", status="success")
+    env = {
+        **ENV,
+        "GITHUB_TOKEN": "fixture",
+        "GITHUB_API_URL": "https://api.github.example",
+        "CANDIDATE_SHA": SHA,
+        "GITHUB_EVENT_PATH": str(tmp_path / "missing-event.json"),
+        "DEFAULT_BRANCH": "main",
+    }
+    ppu_wheel_donors.main(env=env, github=gh)
+    assert not any(call[1] == ROOT for call in gh.calls)
+    assert any(
+        call[1] == ROOT + f"/actions/workflows/{ppu_wheel_donors.NIGHTLY_WHEELS}/runs"
+        for call in gh.calls
+    )
+
+
+def test_wheel_donors_main_falls_back_to_api_and_reads_valid_event_file(
+    tmp_path, github_output
+):
+    from scripts.ci import ppu_wheel_donors
+
+    for event_file, extra_env, expect_root_call in (
+        (tmp_path / "missing.json", {}, True),
+        (tmp_path / "event.json", {"DEFAULT_BRANCH": ""}, False),
+    ):
+        if event_file.name == "event.json":
+            event_file.write_text(
+                json.dumps({"repository": {"default_branch": "main"}})
+            )
+        gh = FakeGitHub()
+        if expect_root_call:
+            gh.add("GET", ROOT, {"default_branch": "main"})
+        gh.page(
+            f"/actions/workflows/{ppu_wheel_donors.NIGHTLY_WHEELS}/runs",
+            [],
+            "workflow_runs",
+            limit=1,
+            page_size=5,
+            branch="main",
+            event="schedule",
+            status="completed",
+        )
+        gh.page(RUNS, [], "workflow_runs", event="workflow_dispatch", status="success")
+        env = {
+            **ENV,
+            "GITHUB_TOKEN": "fixture",
+            "GITHUB_API_URL": "https://api.github.example",
+            "CANDIDATE_SHA": SHA,
+            "GITHUB_EVENT_PATH": str(event_file),
+            **extra_env,
+        }
+        ppu_wheel_donors.main(env=env, github=gh)
+        assert any(call[1] == ROOT for call in gh.calls) is expect_root_call
+
+
+def test_wheel_donors_main_fails_closed_on_corrupt_event_file(tmp_path):
+    from scripts.ci import ppu_wheel_donors
+
+    bad_event = tmp_path / "event.json"
+    bad_event.write_text("{bad")
+    env = {
+        **ENV,
+        "GITHUB_TOKEN": "fixture",
+        "GITHUB_API_URL": "https://api.github.example",
+        "CANDIDATE_SHA": SHA,
+        "GITHUB_EVENT_PATH": str(bad_event),
+        "DEFAULT_BRANCH": "main",
+    }
+    with pytest.raises(json.JSONDecodeError):
+        ppu_wheel_donors.main(env=env, github=FakeGitHub())

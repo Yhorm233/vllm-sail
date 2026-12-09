@@ -141,9 +141,8 @@ default-branch executor. A different or unverifiable launcher keeps the regular
 CI selection. A missing or incomplete diff uses the full PR CI path.
 `ready-run-all-tests` requests the full path and all runnable Fast Sanity policies.
 
-Manually dispatch PPU ops tests (`ppu-ops-tests.yaml`) in GitHub Actions for
-operator tests. Dispatch PPU debug (`ppu-debug.yaml`) to rerun pin UT and/or
-model tests on existing builds.
+Dispatch PPU debug (`ppu-debug.yaml`) to rerun pin UT and/or model tests on
+existing builds.
 
 The formal command path intentionally loads its executor from the default
 branch, so `/ci run` tests PR source but cannot exercise workflow definitions

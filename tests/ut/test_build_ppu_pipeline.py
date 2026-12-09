@@ -264,31 +264,19 @@ def test_build_workflow_uses_script_and_retains_artifacts() -> None:
     assert "bash scripts/ci/build_ppu_wheels.sh" in text
     import yaml
 
-    ops = yaml.safe_load((WORKFLOW.parent / "ppu-ops-tests.yaml").read_text())["jobs"]
-    for job in (yaml.safe_load(text)["jobs"]["build"], ops["ops-build"]):
-        uploads = {
-            step["with"]["name"]: step["with"]
-            for step in job["steps"]
-            if step.get("uses") == "actions/upload-artifact@v4"
-        }
-        assert set(uploads) == {
-            "ppu-wheels-${{ github.run_id }}",
-            "ppu-build-diagnostics-${{ github.run_id }}",
-        }
-        assert all(config["retention-days"] == 14 for config in uploads.values())
-        assert all(config["overwrite"] is True for config in uploads.values())
-        assert (
-            uploads["ppu-wheels-${{ github.run_id }}"]["if-no-files-found"] == "error"
-        )
-    for job, name in (
-        ("detect-ops-changes", "changes"),
-        ("select-ops-tests", "selection"),
-    ):
-        assert any(
-            step.get("with", {}).get("name")
-            == f"ppu-ops-{name}-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}"
-            for step in ops[job]["steps"]
-        )
+    job = yaml.safe_load(text)["jobs"]["build"]
+    uploads = {
+        step["with"]["name"]: step["with"]
+        for step in job["steps"]
+        if step.get("uses") == "actions/upload-artifact@v4"
+    }
+    assert set(uploads) == {
+        "ppu-wheels-${{ github.run_id }}",
+        "ppu-build-diagnostics-${{ github.run_id }}",
+    }
+    assert all(config["retention-days"] == 14 for config in uploads.values())
+    assert all(config["overwrite"] is True for config in uploads.values())
+    assert uploads["ppu-wheels-${{ github.run_id }}"]["if-no-files-found"] == "error"
     assert "if-no-files-found: error" in text
     assert "if-no-files-found: warn" in text
     assert "if: always()" in text
@@ -423,10 +411,6 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
 
     from scripts.ci import ppu_ci_images
 
-    ops_build_image = (
-        "download.t-head.cn/docker_release/pytorch@sha256:"
-        "a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80"
-    )
     wheel_build_image = (
         "download.t-head.cn/docker_release/pytorch@sha256:"
         "d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b"
@@ -437,13 +421,6 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
             f"{wf_path.name} must read runtime_image from scripts/ci/ppu_ci_images.json"
         )
     workflow = yaml.safe_load(WORKFLOW.read_text())
-    inputs = yaml.safe_load((WORKFLOW.parent / "ppu-ops-tests.yaml").read_text())[True][
-        "workflow_dispatch"
-    ]["inputs"]
-    assert not {"sdk_url", "torch_url"} & inputs.keys()
-    assert inputs["build_image"]["default"] == ops_build_image
-    assert inputs["ops_image"]["required"] is True
-    assert "default" not in inputs["ops_image"]
     build = workflow["jobs"]["build"]
     build_image = f"${{{{ inputs.build_image || '{wheel_build_image}' }}}}"
     assert build["container"] == {"image": build_image}
@@ -462,7 +439,6 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
         "ppu-pr-nightly.yaml": "build",
         "ppu-recipe-fast-sanity.yaml": "build",
         "nightly-wheels.yaml": "build",
-        "perf-regression.yaml": "build",
     }
     for name, job_name in wheel_callers.items():
         jobs = yaml.safe_load((WORKFLOW.parent / name).read_text())["jobs"]
@@ -477,14 +453,8 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
         "_ppu-recipe-fast-sanity.yaml",
         "_ppu-upstream-reuse.yaml",
     }
-    bare_metal_leaf_workflows = {
-        "_ppu-kernel-perf.yaml",
-    }
     k8s_leaf_scripts = set()
-    bare_metal_leaf_scripts = set()
-    for name in sorted(
-        trusted_checkout_workflows | k8s_pr_leaf_workflows | bare_metal_leaf_workflows
-    ):
+    for name in sorted(trusted_checkout_workflows | k8s_pr_leaf_workflows):
         runtime_workflow = yaml.safe_load((WORKFLOW.parent / name).read_text())
         job_with_image, set_image = next(
             (job, step)
@@ -523,7 +493,7 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
                 'python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --github-env "$GITHUB_ENV"'
                 in set_image["run"]
             )
-        elif name in k8s_pr_leaf_workflows:
+        else:
             assert "if" not in set_image
             assert set_image["id"] == "runtime-image"
             assert set_image["uses"] == "actions/github-script@v7"
@@ -539,28 +509,11 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
             assert "core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);" in script_body
             assert "core.setOutput('image', image);" in script_body
             k8s_leaf_scripts.add(script_body)
-        else:
-            assert set_image["if"] == "github.event_name != 'pull_request'"
-            assert set_image["uses"] == "actions/github-script@v7"
-            assert set_image["with"]["retries"] == 3
-            script_body = set_image["with"]["script"]
-            assert "path: 'scripts/ci/ppu_ci_images.json'" in script_body
-            assert "ref: context.sha" in script_body
-            assert "core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);" in script_body
-            bare_metal_leaf_scripts.add(script_body)
     assert len(k8s_leaf_scripts) == 1
-    assert len(bare_metal_leaf_scripts) == 1
     pipeline = yaml.safe_load((WORKFLOW.parent / "ppu-build-and-test.yaml").read_text())
     assert "runtime_image" not in pipeline[True]["workflow_call"]["inputs"]
     assert "secrets" not in pipeline[True]["workflow_call"]
     assert "secrets" not in pipeline["jobs"]["build"]
-    preview = yaml.safe_load((WORKFLOW.parent / "kernel-perf-label.yaml").read_text())
-    build_job = next(
-        job
-        for job in preview["jobs"].values()
-        if job.get("uses") == "./.github/workflows/_ppu-build.yaml"
-    )
-    assert "secrets" not in build_job
     for job in ("pin-unit-tests", "model-tests", "recipe-sanity"):
         assert not {"image", "runtime_image"} & pipeline["jobs"][job]["with"].keys()
     fast_inputs = yaml.safe_load(

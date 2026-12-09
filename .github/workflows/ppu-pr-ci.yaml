@@ -60,6 +60,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           CI_TRUSTED_USERS: ${{ vars.CI_TRUSTED_USERS }}
+          INPUTS_JSON: ${{ toJSON(inputs) }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: python3 -m scripts.ci.ppu_ci_command validate
 
   cpu:
@@ -117,4 +119,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           NEEDS: ${{ toJSON(needs) }}
+          INPUTS_JSON: ${{ toJSON(inputs) }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: python3 -m scripts.ci.ppu_ci_command report

@@ -38,7 +38,7 @@ from vllm.models.step5.common.ops.summary_update import (
     _update_decode_values,
 )
 from vllm.platforms import current_platform
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 
 from vllm_sail import envs
 
@@ -47,7 +47,10 @@ try:
 except ImportError:  # Triton-less test environments never compile kernels.
     cuda_capability_geq = None
 
-libdevice = tl.extra.cuda.libdevice
+try:
+    libdevice = tl.extra.cuda.libdevice
+except AttributeError:  # Triton-less / placeholder environments never compile kernels.
+    libdevice = tldevice
 
 
 def indexer_fp16() -> bool:

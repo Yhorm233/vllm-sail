@@ -207,9 +207,10 @@ export PIP_CONSTRAINT="/tmp/ppu-recipe-image-constraints.txt"
 python "${CI_SCRIPT_DIR}/ppu_image_stack.py" capture \
     --sdk /usr/local/PPU_SDK --output "${image_stack}" \
     --constraints "${PIP_CONSTRAINT}"
+numpy_version="$(python -c 'from importlib.metadata import version; print(version("numpy"))')"
+printf 'numpy===%s\n' "${numpy_version}" >> "${PIP_CONSTRAINT}"
 if [[ "${TIER}" == "model_sanity" ]]; then
-    numpy_version="$(python -c 'from importlib.metadata import version; print(version("numpy"))')"
-    printf 'numpy===%s\npyarrow<26\n' "${numpy_version}" >> "${PIP_CONSTRAINT}"
+    printf 'pyarrow<26\n' >> "${PIP_CONSTRAINT}"
 fi
 
 if [[ "${SKIP_WHEEL_INSTALL}" == "false" ]]; then

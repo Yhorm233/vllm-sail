@@ -19,9 +19,6 @@ MODELS = ROOT / "scripts" / "ci" / "ppu_e2e_models.json"
 EVAL_SCRIPT = ROOT / "scripts" / "eval" / "ppu_gsm8k_eval.py"
 GOLDEN = ROOT / "tests" / "e2e" / "models" / "_golden"
 MODEL_WORKFLOW = ROOT / ".github" / "workflows" / "_ppu-model-tests.yaml"
-KERNEL_PERF_WORKFLOW = ROOT / ".github" / "workflows" / "_ppu-kernel-perf.yaml"
-KERNEL_PERF_LABEL_WORKFLOW = ROOT / ".github" / "workflows" / "kernel-perf-label.yaml"
-PERF_REGRESSION_WORKFLOW = ROOT / ".github" / "workflows" / "perf-regression.yaml"
 
 
 def _load_select():
@@ -357,7 +354,7 @@ def test_evaluator_requires_dataset_environment_without_hardcoded_paths() -> Non
 # --- workflows ---------------------------------------------------------------
 
 
-def test_model_workflow_is_call_only_and_uses_docker_runner() -> None:
+def test_model_workflow_is_call_only_and_uses_cluster_runner() -> None:
     workflow = _workflow(MODEL_WORKFLOW)
     assert set(workflow[True]) == {"workflow_call"}
     prepare = workflow["jobs"]["prepare"]
@@ -411,99 +408,6 @@ def test_workflows_pull_wheels_by_run_id_and_keep_python_frontend() -> None:
     smoke_text = SMOKE.read_text()
     assert "VLLM_USE_RUST_FRONTEND=0" in smoke_text
     assert "VLLM_USE_RUST_BENCH=0" in smoke_text
-
-
-def test_kernel_perf_label_workflow_structure() -> None:
-    """kernel-perf-label.yaml triggers independently via the kernel-perf label."""
-    workflow = _workflow(KERNEL_PERF_LABEL_WORKFLOW)
-    assert workflow["name"] == "Kernel Perf Gate"
-    assert set(workflow[True]) == {"pull_request"}
-    pr = workflow[True]["pull_request"]
-    assert set(pr["types"]) == {"labeled", "synchronize", "reopened"}
-
-    # Fresh-build design: build + kernel-perf (no resolve-build)
-    assert set(workflow["jobs"]) == {"build", "kernel-perf"}
-
-    build = workflow["jobs"]["build"]
-    # Build job is a reusable workflow call to _ppu-build.yaml
-    assert build["uses"] == "./.github/workflows/_ppu-build.yaml"
-    # Guard: label + not draft + correct label on labeled event
-    assert "kernel-perf" in build["if"]
-    assert "!github.event.pull_request.draft" in build["if"]
-    assert "github.event.label.name == 'kernel-perf'" in build["if"]
-    # Build checks out and packages the PR head
-    assert build["with"]["pr_head_sha"] == ("${{ github.event.pull_request.head.sha }}")
-
-    kp = workflow["jobs"]["kernel-perf"]
-    assert kp["needs"] == "build"
-    assert kp["uses"] == "./.github/workflows/_ppu-kernel-perf.yaml"
-    assert kp["with"]["pr_mode"] is True
-    assert kp["with"]["pr_head_sha"] == ("${{ github.event.pull_request.head.sha }}")
-    # build_run_id uses the caller's own run_id (fresh build, not external)
-    assert kp["with"]["build_run_id"] == "${{ github.run_id }}"
-    assert kp["with"]["wheel_source_sha"] == (
-        "${{ github.event.pull_request.head.sha }}"
-    )
-
-    # This workflow is NOT part of ppu-build-and-test gate
-    gate_text = (ROOT / ".github/workflows/ppu-build-and-test.yaml").read_text()
-    assert "kernel-perf-label" not in gate_text
-
-
-def test_weekly_perf_builds_current_commit_and_never_resolves_old_runs() -> None:
-    workflow = _workflow(PERF_REGRESSION_WORKFLOW)
-    assert set(workflow[True]) == {"workflow_dispatch", "schedule"}
-    assert workflow[True]["schedule"] == [{"cron": "0 20 * * 1"}]
-    dispatch_inputs = (workflow[True]["workflow_dispatch"] or {}).get("inputs") or {}
-    assert "build_run_id" not in dispatch_inputs
-    assert workflow["permissions"] == {"contents": "read", "actions": "read"}
-    assert workflow["cache-mode"] == "none"
-    assert set(workflow["jobs"]) == {"build", "perf"}
-
-    build = workflow["jobs"]["build"]
-    assert build["uses"] == "./.github/workflows/_ppu-build.yaml"
-    assert build["with"] == {"pr_head_sha": "${{ github.sha }}"}
-
-    perf = workflow["jobs"]["perf"]
-    assert perf["needs"] == "build"
-    assert perf["uses"] == "./.github/workflows/_ppu-kernel-perf.yaml"
-    assert perf["permissions"] == {"contents": "read", "actions": "read"}
-    assert perf["with"] == {
-        "pr_mode": False,
-        "pr_head_sha": "${{ github.sha }}",
-        "build_run_id": "${{ github.run_id }}",
-        "wheel_source_sha": "${{ github.sha }}",
-    }
-
-    text = PERF_REGRESSION_WORKFLOW.read_text()
-    assert "ppu-build-and-test.yaml/runs" not in text
-    assert "api.github.com" not in text
-    assert "latest successful" not in text
-    assert "k8s-runner-group-cpu-thead" not in text
-    assert "ppu-scheduler-action" not in text
-
-
-def test_kernel_perf_workflow_is_call_only_and_uses_docker_runner() -> None:
-    workflow = _workflow(KERNEL_PERF_WORKFLOW)
-    assert workflow["name"] == "PPU kernel performance"
-    assert set(workflow[True]) == {"workflow_call"}
-    assert set(workflow["jobs"]) == {"kernel-perf"}
-    kp = workflow["jobs"]["kernel-perf"]
-    assert kp["runs-on"] == "8-ppu-m890p"
-    assert kp["timeout-minutes"] == 60
-    assert "container" not in kp
-    inputs = workflow[True]["workflow_call"]["inputs"]
-    assert inputs["wheel_source_sha"]["required"] is True
-    assert inputs["wheel_source_sha"]["type"] == "string"
-    runtime = next(
-        step
-        for step in kp["steps"]
-        if "ppu_runtime_container.sh" in step.get("run", "")
-    )
-    assert runtime["env"]["PPU_CI_WHEEL_SOURCE_SHA"] == "${{ inputs.wheel_source_sha }}"
-    text = KERNEL_PERF_WORKFLOW.read_text()
-    assert 'ppu_runtime_container.sh" kernel-perf' in text
-    assert "ppu-scheduler-action" not in text
 
 
 def test_runtime_container_kernel_perf_mode() -> None:

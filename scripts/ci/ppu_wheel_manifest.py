@@ -768,6 +768,16 @@ def main() -> None:
         tree_sha256 = build_recipes_archive(
             args.sail_source, args.directory / RECIPES_ARCHIVE
         )
+        # K8s staging may omit the SAIL checkout's .git directory. The probe
+        # supplies the revision verified on the runner in that case.
+        if args.sail_commit and not (args.sail_source / ".git").exists():
+            if not re.fullmatch(r"[0-9a-f]{40}", args.sail_commit):
+                parser.error("invalid staged SAIL commit")
+            sail_commit = args.sail_commit
+        else:
+            sail_commit = _git_commit(args.sail_source)
+            if args.sail_commit and sail_commit != args.sail_commit:
+                parser.error("SAIL checkout does not match --sail-commit")
         result = {
             "schema": 1,
             "commits": {
@@ -776,7 +786,7 @@ def main() -> None:
                     if args.vllm_commit is not None
                     else _git_commit(args.vllm_source)
                 ),
-                "vllm-sail": _git_commit(args.sail_source),
+                "vllm-sail": sail_commit,
             },
             "wheels": wheels,
             "recipe_tree_sha256": tree_sha256,

@@ -16,7 +16,7 @@ on:
         description: Stages to rerun against the existing build
         required: true
         type: choice
-        options: [both, pin-ut, model-tests, kernel-perf]
+        options: [both, pin-ut, model-tests]
         default: both
       models:
         description: Comma-separated smoke model catalog keys
@@ -54,15 +54,3 @@ jobs:
       build_run_id: ${{ inputs.build_run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha }}
       models: ${{ inputs.models }}
-
-  kernel-perf:
-    name: PPU kernel perf
-    if: inputs.target == 'both' || inputs.target == 'kernel-perf'
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/_ppu-kernel-perf.yaml
-    with:
-      pr_mode: false
-      build_run_id: ${{ inputs.build_run_id }}
-      wheel_source_sha: ${{ inputs.wheel_source_sha }}
