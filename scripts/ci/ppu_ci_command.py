@@ -2,6 +2,8 @@
 """Stdlib-only PPU CI control plane; executor runs are the sole run database."""
 
 import argparse
+import gzip
+import http.client
 import json
 import os
 import re
@@ -85,36 +87,42 @@ def parse_command(event):
 class GitHub:
     """REST/GraphQL JSON transport. HTTP failures retain their status code."""
 
-    def __init__(self, token, api_url="https://api.github.com"):
-        self.token, self.api_url = token, api_url.rstrip("/")
+    def __init__(self, token, api_url="https://api.github.com", *, sleep=time.sleep):
+        self.token, self.api_url, self.sleep = token, api_url.rstrip("/"), sleep
 
     def request(self, method, path, data=None, params=None):
         base = self.api_url.removesuffix("/v3") if path == "/graphql" else self.api_url
-        url = base + path
-        if params:
-            url += "?" + urllib.parse.urlencode(params)
-        request = urllib.request.Request(
-            url,
-            data=json.dumps(data).encode() if data is not None else None,
-            method=method,
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Accept": "application/vnd.github+json",
-                "Content-Type": "application/json",
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-        )
-        with urllib.request.urlopen(request, timeout=30) as response:
-            body = response.read()
-        return json.loads(body) if body else None
+        url = base + path + (f"?{urllib.parse.urlencode(params)}" if params else "")
+        payload = json.dumps(data).encode() if data is not None else None
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/vnd.github+json",
+            "Accept-Encoding": "gzip",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        attempts = 3 if method == "GET" else 1
+        for attempt in range(attempts):
+            req = urllib.request.Request(url, payload, headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=30) as response:
+                    body, hdrs = response.read(), getattr(response, "headers", None)
+                    enc = hdrs.get("Content-Encoding", "") if hdrs is not None else ""
+                if body and "gzip" in enc.lower():
+                    body = gzip.decompress(body)
+                return json.loads(body) if body else None
+            except urllib.error.HTTPError:
+                raise
+            except (http.client.HTTPException, OSError, EOFError):
+                if attempt + 1 == attempts:
+                    raise
+                self.sleep(0.5 * (attempt + 1))
 
     def graphql(self, query, variables):
-        result = self.request(
-            "POST", "/graphql", {"query": query, "variables": variables}
-        )
-        if result.get("errors"):
+        res = self.request("POST", "/graphql", {"query": query, "variables": variables})
+        if res.get("errors"):
             raise RuntimeError("GitHub GraphQL request failed")
-        return result["data"]
+        return res["data"]
 
 
 class Controller:
@@ -123,17 +131,14 @@ class Controller:
     command_help = HELP
 
     def __init__(self, github, event, env=None, sleep=time.sleep):
-        self.gh, self.event = github, event
+        self.gh, self.event, self.sleep = github, event, sleep
         self.env = os.environ if env is None else env
-        self.sleep = sleep
         self.repo = self.env["GITHUB_REPOSITORY"]
-        self.root = f"/repos/{self.repo}"
         server = self.env.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
-        self.url = f"{server}/{self.repo}"
+        self.root, self.url = f"/repos/{self.repo}", f"{server}/{self.repo}"
         self._trees, self._path_cache = {}, {}
-        self.trusted = set(
-            re.split(r"[,\s]+", self.env.get("CI_TRUSTED_USERS", "").lower())
-        )
+        raw_trusted = self.env.get("CI_TRUSTED_USERS", "").lower()
+        self.trusted = set(re.split(r"[,\s]+", raw_trusted))
 
     def api(self, method, path, data=None, params=None):
         return self.gh.request(method, self.root + path, data, params)
@@ -182,16 +187,12 @@ class Controller:
             "reviewDecision"
         )
         if decision == "APPROVED":
-            latest = {}
+            latest, states = {}, {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+            reviews = self.pages(f"/pulls/{pr['number']}/reviews")
             for review in sorted(
-                self.pages(f"/pulls/{pr['number']}/reviews"),
-                key=lambda r: (r.get("submitted_at") or "", r["id"]),
+                reviews, key=lambda r: (r.get("submitted_at") or "", r["id"])
             ):
-                if review.get("user") and review["state"] in (
-                    "APPROVED",
-                    "CHANGES_REQUESTED",
-                    "DISMISSED",
-                ):
+                if review.get("user") and review["state"] in states:
                     latest[review["user"]["login"].lower()] = review["state"]
             for reviewer, state in latest.items():
                 if state == "APPROVED" and (
@@ -495,10 +496,11 @@ class Controller:
                     queued_url = run["html_url"]
             if queued_url and not pending_sup:
                 break
-        if queued_url:
-            return warning + f"PPU CI queued for {sha[:12]}: {queued_url}"
-        return warning + (
-            f"Dispatch accepted; run link pending: {self.url}/actions/workflows/{WORKFLOW}"
+        return (
+            warning + f"PPU CI queued for {sha[:12]}: {queued_url}"
+            if queued_url
+            else warning
+            + f"Dispatch accepted; run link pending: {self.url}/actions/workflows/{WORKFLOW}"
         )
 
     def cancel(self, pr, login):
@@ -592,20 +594,19 @@ class Controller:
         if len(cjson.encode("utf-8")) > MAX_CHANGED_FILES_JSON_BYTES:
             cjson = ""
         run_all = not skip and not cjson
-        fixture_dir = "tests/upstream_reuse/config_fixtures/"
-        launcher = "scripts/ci/ppu_upstream_reuse.sh"
+        fdir = "tests/upstream_reuse/config_fixtures/"
+        lnch = "scripts/ci/ppu_upstream_reuse.sh"
+        rm = "tests/upstream_reuse/REUSE_MANIFEST.toml"
         upstream_reuse_only = bool(
             cjson
             and pr["base"]["ref"] == self.default_branch
             and all(
-                path == "tests/upstream_reuse/REUSE_MANIFEST.toml"
-                or (path.startswith(fixture_dir) and path.endswith(".json"))
-                for path in paths
+                p == rm or (p.startswith(fdir) and p.endswith(".json")) for p in paths
             )
             and best_effort(
                 lambda: (
-                    self.tree_entries(h)[launcher]
-                    == self.tree_entries(self.env["GITHUB_SHA"])[launcher]
+                    self.tree_entries(h)[lnch]
+                    == self.tree_entries(self.env["GITHUB_SHA"])[lnch]
                 )
             )
         )

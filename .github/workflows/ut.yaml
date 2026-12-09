@@ -34,7 +34,7 @@ jobs:
     runs-on: sail-cluster
     timeout-minutes: 45
     container:
-      image: ghcr.io/actions/actions-runner:latest
+      image: ghcr.io/vllm-project/vllm-sail/cpu-ut:latest
     defaults:
       run:
         shell: bash
@@ -49,55 +49,61 @@ jobs:
         with:
           ref: ${{ inputs.pr_head_sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Ensure C++ and CMake host toolchain
+      - name: Activate preinstalled Python venv
         run: |
           set -euo pipefail
-          if [ -n "${pythonLocation:-}" ] && [ -d "${pythonLocation}/lib" ]; then
-            ld_prefix=()
-            if [ "$(id -u)" -ne 0 ]; then
-              ld_prefix=(/usr/bin/sudo -n)
-            fi
-            printf '%s\n' "${pythonLocation}/lib" | "${ld_prefix[@]}" /usr/bin/tee /etc/ld.so.conf.d/setup-python.conf >/dev/null
-            "${ld_prefix[@]}" /usr/sbin/ldconfig
-          fi
-          if ! command -v c++ >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
-            apt_prefix=()
-            if [ "$(id -u)" -ne 0 ]; then
-              apt_prefix=(/usr/bin/sudo -n)
-            fi
-            "${apt_prefix[@]}" /usr/bin/apt-get update -qq || \
-              env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                "${apt_prefix[@]}" /usr/bin/apt-get update -qq
-            "${apt_prefix[@]}" /usr/bin/apt-get install -y --no-install-recommends g++ make cmake || \
-              env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                "${apt_prefix[@]}" /usr/bin/apt-get install -y --no-install-recommends g++ make cmake
-          fi
-          need_cmake=1
-          if command -v cmake >/dev/null 2>&1; then
-            ver="$(cmake --version | awk 'NR==1{print $3}')"
-            if python -c 'import sys; sys.exit(0 if tuple(map(int, sys.argv[1].split(".")[:2])) >= (3, 26) else 1)' "$ver"; then
-              need_cmake=0
-            fi
-          fi
-          if [ "$need_cmake" -eq 1 ]; then
-            tool_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cmake-tool.XXXXXX")"
-            python -m venv "$tool_dir/venv"
-            "$tool_dir/venv/bin/python" -m pip install --quiet --no-cache-dir "cmake>=3.26" || \
-              env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                "$tool_dir/venv/bin/python" -m pip install --quiet --no-cache-dir "cmake>=3.26"
-            mkdir -p "$tool_dir/bin"
-            ln -s "$tool_dir/venv/bin/cmake" "$tool_dir/bin/cmake"
-            printf '%s\n' "$tool_dir/bin" >> "$GITHUB_PATH"
-          fi
+          venv_bin="/opt/cpu-ut/venv/${{ matrix.python-version }}/bin"
+          test -x "$venv_bin/python"
+          printf '%s\n' "$venv_bin" >> "$GITHUB_PATH"
       - name: Install CPU-only test tooling
         run: |
           set -euo pipefail
+          if python - <<'PY'
+          import importlib.metadata
+          import re
+          from pathlib import Path
+          from packaging.requirements import InvalidRequirement, Requirement
+
+          req_file = Path("requirements/dev.txt")
+          if not req_file.is_file():
+              raise SystemExit(1)
+          for raw in req_file.read_text(encoding="utf-8").splitlines():
+              if raw.rstrip().endswith("\\"):
+                  raise SystemExit(1)
+              line = re.sub(r"(?:^|\s+)#.*$", "", raw).strip()
+              if not line:
+                  continue
+              if line.startswith("-") or "$" in line or "#" in line or "\\" in line:
+                  raise SystemExit(1)
+              try:
+                  req = Requirement(line)
+              except InvalidRequirement:
+                  raise SystemExit(1)
+              if req.marker and not req.marker.evaluate():
+                  continue
+              if req.url or req.extras:
+                  raise SystemExit(1)
+              try:
+                  ver = importlib.metadata.version(req.name)
+              except importlib.metadata.PackageNotFoundError:
+                  raise SystemExit(1)
+              if not req.specifier.contains(ver, prereleases=True):
+                  raise SystemExit(1)
+          PY
+          then
+            echo "Preinstalled CPU UT venv already satisfies requirements/dev.txt"
+            exit 0
+          fi
+          pip_python="python"
+          if [ ! -w "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" ]; then
+            overlay="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cpu-ut-overlay.XXXXXX")"
+            python -m venv "$overlay"
+            printf '%s\n' "$overlay/bin" >> "$GITHUB_PATH"
+            pip_python="$overlay/bin/python"
+          fi
           env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY -u PIP_PROXY \
-            python -m pip install --no-cache-dir -r requirements/dev.txt || \
-            python -m pip install --no-cache-dir -r requirements/dev.txt
+            "$pip_python" -m pip install --no-cache-dir -r requirements/dev.txt || \
+            "$pip_python" -m pip install --no-cache-dir -r requirements/dev.txt
       - name: Require CPU test toolchain
         run: |
           python - <<'PY'
@@ -109,7 +115,12 @@ jobs:
           for tool in ("cmake", "c++", "make"):
               subprocess.run([tool, "--version"], check=True)
           subprocess.run(
-              [sys.executable, "-c", "import sys; assert sys.version_info >= (3, 10)"],
+              [
+                  sys.executable,
+                  "-c",
+                  "import sys; assert sys.version_info >= (3, 10); assert sys.version_info[:2] == tuple(map(int, sys.argv[1].split('.')))",
+                  "${{ matrix.python-version }}",
+              ],
               env={"PATH": os.defpath},
               check=True,
           )

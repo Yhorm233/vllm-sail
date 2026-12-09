@@ -2,11 +2,13 @@
 """CPU-only contracts for the PPU command control plane."""
 
 import copy
+import gzip
+import http.client
 import importlib
 import io
 import json
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import pytest
 import yaml
@@ -1404,6 +1406,100 @@ def test_client_empty_response_and_http_errors(monkeypatch):
         gh.request("POST", "/dispatch", {})
 
 
+def test_client_requests_and_decompresses_gzip_responses(monkeypatch):
+    seen = []
+
+    class GzipResponse(io.BytesIO):
+        def __init__(self, payload: bytes):
+            super().__init__(gzip.compress(payload))
+            self.headers = http.client.HTTPMessage()
+            self.headers["Content-Encoding"] = "gzip"
+
+    def open_request(request, timeout):
+        seen.append(request)
+        if request.full_url.endswith("/empty"):
+            return GzipResponse(b"")
+        return GzipResponse(json.dumps({"ok": True}).encode())
+
+    monkeypatch.setattr("urllib.request.urlopen", open_request)
+    gh = module().GitHub("fixture", sleep=lambda _: None)
+    assert gh.request("GET", "/runs") == {"ok": True}
+    assert seen[-1].get_header("Accept-encoding") == "gzip"
+    assert gh.request("GET", "/empty") is None
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: http.client.IncompleteRead(b"partial", 42),
+        lambda: EOFError("truncated gzip"),
+        lambda: ConnectionResetError("peer reset"),
+        lambda: URLError("transient error"),
+    ],
+)
+def test_client_get_retries_transient_transport_errors(monkeypatch, exc_factory):
+    calls, sleeps = 0, []
+
+    def open_request(request, timeout):
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise exc_factory()
+        return io.BytesIO(b'{"recovered":true}')
+
+    monkeypatch.setattr("urllib.request.urlopen", open_request)
+    gh = module().GitHub("fixture", sleep=sleeps.append)
+    assert gh.request("GET", "/runs") == {"recovered": True}
+    assert calls == 3
+    assert sleeps == [0.5, 1.0]
+
+
+def test_client_get_raises_after_exhausting_retries(monkeypatch):
+    calls, sleeps = 0, []
+
+    def fail(request, timeout):
+        nonlocal calls
+        calls += 1
+        raise http.client.IncompleteRead(b"part", 10)
+
+    monkeypatch.setattr("urllib.request.urlopen", fail)
+    gh = module().GitHub("fixture", sleep=sleeps.append)
+    with pytest.raises(http.client.IncompleteRead):
+        gh.request("GET", "/runs")
+    assert calls == 3
+    assert sleeps == [0.5, 1.0]
+
+
+def test_client_never_retries_post_or_http_errors(monkeypatch):
+    calls, sleeps = 0, []
+
+    def fail_incomplete(request, timeout):
+        nonlocal calls
+        calls += 1
+        raise http.client.IncompleteRead(b"part", 10)
+
+    monkeypatch.setattr("urllib.request.urlopen", fail_incomplete)
+    gh = module().GitHub("fixture", sleep=sleeps.append)
+    with pytest.raises(http.client.IncompleteRead):
+        gh.request("POST", "/dispatch", {})
+    assert calls == 1
+    assert sleeps == []
+
+    calls = 0
+
+    def fail_http(request, timeout):
+        nonlocal calls
+        calls += 1
+        raise http_error(404)
+
+    monkeypatch.setattr("urllib.request.urlopen", fail_http)
+    with pytest.raises(HTTPError) as exc_info:
+        gh.request("GET", "/missing")
+    assert exc_info.value.code == 404
+    assert calls == 1
+    assert sleeps == []
+
+
 def test_cli_uses_env_transport_and_propagates_report_status_error(
     tmp_path, monkeypatch
 ):
@@ -1620,6 +1716,45 @@ def test_validate_skips_ppu_for_non_executable_changes(files, github_output, cap
         for c in gh.calls
     )
     assert "mode=skip" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "filename,expected_skip",
+    [
+        ("docs/guide.md", "true"),
+        ("tests/upstream_reuse/REUSE_MANIFEST.toml", "false"),
+    ],
+)
+def test_validate_without_github_sha_degrades_safely(
+    filename, expected_skip, github_output
+):
+    control, gh, _ = executor_setup()
+    control.env.pop("GITHUB_SHA", None)
+    gh.add("GET", ROOT + "/pulls/7", {**PR, "changed_files": 1})
+    gh.page("/pulls/7/files", [{"filename": filename, "status": "modified"}])
+    gh.add(
+        "GET",
+        ROOT + f"/git/trees/{SHA}",
+        {
+            "truncated": False,
+            "tree": [
+                {
+                    "path": "scripts/ci/ppu_upstream_reuse.sh",
+                    "mode": "100755",
+                    "type": "blob",
+                    "sha": BLOB,
+                }
+            ],
+        },
+        params={"recursive": 1},
+    )
+    control.validate()
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert outputs["skip_ppu"] == expected_skip
+    assert outputs["upstream_reuse_only"] == "false"
+    assert outputs["pr_head_ref"] == "feature/ci"
 
 
 @pytest.mark.parametrize(

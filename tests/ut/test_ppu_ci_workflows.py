@@ -1724,7 +1724,7 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator(tmp_path):
     cpu = config["jobs"]["cpu-unit-tests"]
     assert cpu["name"] == "CPU UT (Python ${{ matrix.python-version }})"
     assert cpu["runs-on"] == "sail-cluster"
-    assert cpu["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
+    assert cpu["container"] == {"image": "ghcr.io/vllm-project/vllm-sail/cpu-ut:latest"}
     assert cpu["defaults"] == {"run": {"shell": "bash"}}
     assert cpu["env"]["PIP_INDEX_URL"] == "https://mirrors.aliyun.com/pypi/simple/"
     assert cpu["timeout-minutes"] == 45
@@ -1745,59 +1745,45 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator(tmp_path):
             },
         }
     ]
-    setup = next(s for s in cpu["steps"] if s.get("uses") == "actions/setup-python@v5")
-    assert setup["with"] == {"python-version": "${{ matrix.python-version }}"}
-    prepare = cpu["steps"][cpu["steps"].index(setup) + 1]
-    assert prepare["name"] == "Ensure C++ and CMake host toolchain"
-    apt_guard = (
-        "if ! command -v c++ >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1"
-        " || ! command -v cmake >/dev/null 2>&1; then"
+    assert not any(
+        s.get("uses", "").startswith("actions/setup-python@") for s in cpu["steps"]
     )
-    before, guarded = prepare["run"].split(apt_guard)
-    assert before.index("/etc/ld.so.conf.d/setup-python.conf") < before.index(
-        "/usr/sbin/ldconfig"
+    assert not any("apt-get" in s.get("run", "") for s in cpu["steps"])
+    activate = next(
+        s for s in cpu["steps"] if s.get("name") == "Activate preinstalled Python venv"
     )
-    missing_tools, after = guarded.split("\nfi\n", 1)
-    install = "/usr/bin/apt-get install -y --no-install-recommends g++ make cmake"
-    assert missing_tools.count(install) == 2
-    assert "apt-get" not in before + after
-
-    assert ">= (3, 26)" in after
-    assert 'if [ "$need_cmake" -eq 1 ]; then' in after
-    assert 'tool_dir="$(mktemp -d ' in after
-    assert 'python -m venv "$tool_dir/venv"' in after
-    assert 'ln -s "$tool_dir/venv/bin/cmake" "$tool_dir/bin/cmake"' in after
-    path_exports = [
-        line.strip() for line in prepare["run"].splitlines() if "GITHUB_PATH" in line
-    ]
-    assert path_exports == [r'''printf '%s\n' "$tool_dir/bin" >> "$GITHUB_PATH"''']
-    tool_installs = {
-        line.strip().removesuffix(" || \\")
-        for line in prepare["run"].splitlines()
-        if "pip install" in line
-    }
-    assert tool_installs == {
-        '"$tool_dir/venv/bin/python" -m pip install --quiet --no-cache-dir "cmake>=3.26"'
-    }
+    assert (
+        'venv_bin="/opt/cpu-ut/venv/${{ matrix.python-version }}/bin"'
+        in activate["run"]
+    )
+    assert 'test -x "$venv_bin/python"' in activate["run"]
+    assert 'printf \'%s\\n\' "$venv_bin" >> "$GITHUB_PATH"' in activate["run"]
     assert "pytest-xdist" in (ROOT / "requirements/dev.txt").read_text().splitlines()
-    install_runs = [
-        s["run"]
-        for s in cpu["steps"]
-        if s is not prepare and "pip install" in s.get("run", "")
-    ]
+    install_runs = [s["run"] for s in cpu["steps"] if "pip install" in s.get("run", "")]
     assert len(install_runs) == 1
     install_run = install_runs[0]
-    assert " ".join(install_run.replace("\\\n", " ").split()) == (
-        "set -euo pipefail "
+    assert 'req_file = Path("requirements/dev.txt")' in install_run
+    assert (
+        "Preinstalled CPU UT venv already satisfies requirements/dev.txt" in install_run
+    )
+    assert 'overlay="$(mktemp -d ' in install_run
+    assert 'python -m venv "$overlay"' in install_run
+    assert 'printf \'%s\\n\' "$overlay/bin" >> "$GITHUB_PATH"' in install_run
+    assert (
         "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY -u PIP_PROXY "
-        "python -m pip install --no-cache-dir -r requirements/dev.txt || "
-        "python -m pip install --no-cache-dir -r requirements/dev.txt"
+        '"$pip_python" -m pip install --no-cache-dir -r requirements/dev.txt || '
+        '"$pip_python" -m pip install --no-cache-dir -r requirements/dev.txt'
+        in " ".join(install_run.replace("\\\n", " ").split())
     )
     require = next(
         s for s in cpu["steps"] if s.get("name") == "Require CPU test toolchain"
     )
     assert 'for tool in ("cmake", "c++", "make"):' in require["run"]
-    assert '[sys.executable, "-c",' in require["run"]
+    assert (
+        "sys.version_info[:2] == tuple(map(int, sys.argv[1].split('.')))"
+        in require["run"]
+    )
+    assert "${{ matrix.python-version }}" in require["run"]
     assert 'env={"PATH": os.defpath}' in require["run"]
     for package in ("torch", "vllm"):
         assert f'assert importlib.util.find_spec("{package}") is None' in require["run"]
@@ -1981,6 +1967,8 @@ def test_ut_install_step_bypasses_all_proxy_vars_before_fallback(tmp_path):
     proxy_env = {key: f"http://proxy.invalid:{i}" for i, key in enumerate(keys, 8000)}
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    site_dir = tmp_path / "site"
+    site_dir.mkdir()
     python = bin_dir / "python"
     python.write_text(
         f"#!{sys.executable}\n"
@@ -1991,6 +1979,11 @@ def test_ut_install_step_bypasses_all_proxy_vars_before_fallback(tmp_path):
             from pathlib import Path
             from pip._internal.network.session import PipSession
 
+            if sys.argv[1:2] == ["-"]:
+                sys.exit(0 if os.environ.get("REQ_SATISFIED") == "1" else 1)
+            if sys.argv[1:2] == ["-c"]:
+                print(os.environ["SITE_DIR"])
+                sys.exit(0)
             env = {k: v for k, v in os.environ.items() if k.lower().endswith("_proxy")}
             with PipSession() as session:
                 settings = session.merge_environment_settings(
@@ -2005,6 +1998,28 @@ def test_ut_install_step_bypasses_all_proxy_vars_before_fallback(tmp_path):
     )
     python.chmod(0o755)
 
+    # Fast-path when preinstalled venv satisfies requirements/dev.txt: zero pip calls.
+    fast_log = tmp_path / "calls-fast.jsonl"
+    fast = subprocess.run(
+        ["bash", "-c", script],
+        cwd=tmp_path,
+        env={
+            **proxy_env,
+            "PATH": f"{bin_dir}{os.pathsep}{os.defpath}",
+            "PIP_INDEX_URL": job["env"]["PIP_INDEX_URL"],
+            "CALL_LOG": str(fast_log),
+            "EXIT_CODES": "[0]",
+            "SITE_DIR": str(site_dir),
+            "REQ_SATISFIED": "1",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert fast.returncode == 0
+    assert "already satisfies requirements/dev.txt" in fast.stdout
+    assert not fast_log.exists()
+
+    # Fallback when requirements/dev.txt is missing or unsatisfied: bypass proxy first.
     for exit_codes in [(0,), (1, 0), (7, 7)]:
         log = tmp_path / f"calls-{exit_codes[0]}.jsonl"
         result = subprocess.run(
@@ -2016,6 +2031,8 @@ def test_ut_install_step_bypasses_all_proxy_vars_before_fallback(tmp_path):
                 "PIP_INDEX_URL": job["env"]["PIP_INDEX_URL"],
                 "CALL_LOG": str(log),
                 "EXIT_CODES": json.dumps(exit_codes),
+                "SITE_DIR": str(site_dir),
+                "REQ_SATISFIED": "0",
             },
         )
         assert result.returncode == exit_codes[-1]
@@ -2025,6 +2042,42 @@ def test_ut_install_step_bypasses_all_proxy_vars_before_fallback(tmp_path):
         if len(calls) == 2:
             assert calls[1]["env"] == proxy_env
             assert calls[1]["proxies"]["https"] == proxy_env["https_proxy"]
+
+
+@pytest.mark.parametrize(
+    ("req_text", "expected_rc"),
+    [
+        ("pytest>=0 # spaced inline comment\n", 0),
+        ("# leading comment\npytest>=0\n", 0),
+        ("pytest<0\n", 1),
+        ('pytest<0; python_version == "${MATRIX_PYTHON}"\n', 1),
+        ("pytest>=0#unspaced-comment\n", 1),
+        ("pytest>=0 \\\n", 1),
+    ],
+)
+def test_ut_fast_path_checker_fails_closed_on_pip_edge_cases(
+    tmp_path, req_text, expected_rc
+):
+    pytest.importorskip("packaging")
+    job = workflow("ut.yaml")["jobs"]["cpu-unit-tests"]
+    script = next(
+        step["run"]
+        for step in job["steps"]
+        if step.get("name") == "Install CPU-only test tooling"
+    )
+    checker = textwrap.dedent(
+        script.split("if python - <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    )
+    req_dir = tmp_path / "requirements"
+    req_dir.mkdir()
+    (req_dir / "dev.txt").write_text(req_text, encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-c", checker],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == expected_rc, result.stderr
 
 
 @pytest.mark.parametrize(
