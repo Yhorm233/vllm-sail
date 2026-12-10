@@ -948,7 +948,7 @@ def test_decode_forensics_and_record_guard_are_wired() -> None:
 
 def test_ppu_class_contract(gate) -> None:
     cls = gate.module.PPUDeepseekV4MegaAttnAttention
-    # 非 INT8 权重默认使用 MXFP8，backend metadata 契约保持不变。
+    # Non-INT8 weights default to MXFP8; backend metadata stays unchanged.
     assert cls.backend_cls is gate.module.DeepseekV4FlashMLABackend
     gate.set_wheel("api")
     instance = cls(_config())
@@ -1462,7 +1462,7 @@ def test_gate_closes_floating_per_token_mode_on_sm80(gate) -> None:
     gate.monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", "1")
     ok, report = gate.module.fused_gate(_config())
     assert ok is False
-    # 默认 MXFP8 可在 SM80 运行；显式浮点 per-token 输出仍要求 SM89。
+    # Default MXFP8 supports SM80; explicit float per-token output still needs SM89.
     assert report.startswith("gate-per-token-cap:")
     assert "8.9" in report
 

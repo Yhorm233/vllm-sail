@@ -27,8 +27,8 @@ through ``flash_mla_cuda``). This module mirrors the upstream layer for PPU:
 * ``backend_cls`` stays ``FLASHMLA_SPARSE_DSV41`` (metadata and KV geometry are unchanged).
   When ``uses_int8_w8a8(vllm_config)`` is True, the ``fp8_ds_mla`` raw-byte
   allocator binds INT8 SWA / ratio=2 INT4 compressed; False retains floating-point KV,
-  默认保留 SWA 和压缩 KV 的 MXFP8/528B；显式启用
-  ``VLLM_SAIL_PPU_KV_NVFP4``（或旧别名）才选择压缩 NVFP4/288B。
+  defaulting to MXFP8/528B for both SWA and compressed KV. Explicitly enabling
+  ``VLLM_SAIL_PPU_KV_NVFP4`` (or a legacy alias) selects compressed NVFP4/288B.
   Device capability only checks whether the mode can run; it does not choose the KV type;
 * capability gate mirrors the kernel's own hard check: PPU and
   ``(major, minor) in {(8, 0), (8, 9)}`` (PR#54
@@ -444,7 +444,10 @@ def _int8_grouped_wo_a(
 def _probe_int8_flashmla(
     prefill, decode, device_index: int, pid: int
 ) -> tuple[bool, str]:
-    """按进程、设备和实际入口缓存探测，旧 wheel 不能仅凭同名 API 通过启动检查。"""
+    """Probe INT8 kernels instead of relying on matching API names.
+
+    Cache results by process, device, and actual kernel entry points.
+    """
     stage = "allocation"
     try:
         with torch.cuda.device(device_index), torch.no_grad():
@@ -468,7 +471,7 @@ def _probe_int8_flashmla(
             main = torch.zeros((1, 128, 1, 528), dtype=torch.int8, device=device)
             main[..., 512:] = 127
             extra = torch.zeros((1, 64, 1, 288), dtype=torch.int8, device=device)
-            # INT4 的 E4M3 scale=1 编码为 0x38，不使用 INT8 的 UE8M0 编码。
+            # INT4 E4M3 encodes scale=1 as 0x38, not the INT8 UE8M0 value.
             extra[..., 256:] = 0x38
             prefill_args = dict(
                 kv=torch.ones((64, 1, 512), dtype=torch.bfloat16, device=device),
@@ -484,7 +487,8 @@ def _probe_int8_flashmla(
                     (1, 512), dtype=torch.int32, device=device
                 ),
             )
-            # prefill 和普通 decode 需要 -4096；packed INT4 decode 还需要 -32。
+            # Prefill and ordinary decode require -4096;
+            # packed INT4 decode also requires -32.
             for probe_stage, entry, args, granularity in (
                 ("prefill", prefill, prefill_args, -_PER_TOKEN_SCALE_GROUP),
                 ("decode", decode, decode_args, -_PER_TOKEN_SCALE_GROUP),
@@ -512,7 +516,7 @@ def _probe_int8_flashmla(
                     or scale.device != device
                 ):
                     raise RuntimeError("INT8 output data/scale contract mismatch")
-    except Exception as exc:  # noqa: BLE001 - 能力检查必须给出启动拒绝原因
+    except Exception as exc:  # noqa: BLE001 - fail closed with startup diagnostics
         return False, (
             f"gate-wheel-int8: FlashMLA INT8 {stage} probe failed: {exc!r}; "
             "requires Prefill PR#108/#112 and Decode PR#90 or later"
@@ -649,7 +653,7 @@ def fused_gate(vllm_config) -> tuple[bool, str]:
             ok, report = _probe_int8_flashmla(
                 api.prefill, api.decode, torch.cuda.current_device(), os.getpid()
             )
-        except Exception as exc:  # noqa: BLE001 - 不让设备初始化错误逃出选择器
+        except Exception as exc:  # noqa: BLE001 - keep device errors inside the gate
             return False, f"gate-wheel-int8: unable to probe FlashMLA: {exc!r}"
         if not ok:
             return False, report
@@ -787,8 +791,9 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
     @property
     def packed_kv_cache_dtype(self):
         # Use the mode pinned before construction; do not reread a different KV encoding from the environment.
-        # INT KV 使用 fp8_ds_mla 原始字节分配器；浮点权重默认 MXFP8/528B，
-        # 仅显式启用 NVFP4 时使用 nvfp4_ds_mla（压缩 KV 为 288B）。
+        # INT KV uses the fp8_ds_mla raw-byte allocator.
+        # Non-INT8 weights default to MXFP8/528B; explicit NVFP4 opt-in
+        # uses nvfp4_ds_mla (288B compressed records).
         return "nvfp4_ds_mla" if self._nvfp4_kv else "fp8_ds_mla"
 
     def get_compressed_kv_cache_spec(self, vllm_config):
@@ -1263,7 +1268,8 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         """Fused decode over the paged records, copied into ``out``.
 
         After INT KV dispatch, floating-point SWA uses 528B MXFP8; compressed records follow
-        ``_nvfp4_kv`` pinned during construction；非 INT8 权重默认保留 528B MXFP8。
+        ``_nvfp4_kv`` pinned during construction. Non-INT8 weights default to
+        528B MXFP8.
         """
         # Upstream v0.32.0 cast positions to int32 inside forward_mqa; vllm
         # main (8b10bda) dropped that cast and forwards the runner's int64

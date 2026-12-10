@@ -207,7 +207,7 @@ _ALIASES = (
 def _rebind_aliases():
     for module_name, module in tuple(sys.modules.items()):
         # PPU MODIFICATION: begin
-        # SAIL MegaAttention 可能在插件安装前导入，也必须重绑定其捕获的上游别名。
+        # Rebind aliases captured by SAIL MegaAttention before plugin installation.
         is_v41_consumer = (
             module_name == _PREFIX
             or module_name.startswith(_PREFIX + ".")

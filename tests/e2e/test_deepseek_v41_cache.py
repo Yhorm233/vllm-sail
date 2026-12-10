@@ -8,7 +8,7 @@ pytestmark = pytest.mark.ppu
 
 @pytest.mark.cap80
 def test_int8_flashmla_startup_capabilities():
-    """在真实 810E 上验证启动探测及缓存，不以入口存在或跳过作为通过证据。"""
+    """Verify INT8 startup probes and caching on real 810E hardware, without skips."""
     import os
 
     import torch
@@ -23,7 +23,7 @@ def test_int8_flashmla_startup_capabilities():
     assert mega._probe_int8_flashmla(*args) == (ok, report)
     assert mega._probe_int8_flashmla.cache_info().hits == 1
 
-    # 模块提前导入后，插件安装必须修复其捕获的 gather；后续 prefill 用例验证数值。
+    # Rebind the early-imported gather; prefill tests verify numerics.
     import vllm_sail
 
     vllm_sail.register_out_of_tree()

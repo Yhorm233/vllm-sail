@@ -265,7 +265,7 @@ def installed(monkeypatch, patch_utils_module):
     )
     module(BASE + ".compressor", rope_quant_insert=store)
     module(BASE + ".nvidia.prefill", dequantize_and_gather_k_cache=gather)
-    # 模拟 SAIL MegaAttention 在插件安装前捕获上游 gather。
+    # Simulate SAIL MegaAttention capturing the upstream gather before patching.
     module(PLUGIN + ".flash_mla_mega_attn", dequantize_and_gather_k_cache=gather)
     backend = type(
         "Backend",
