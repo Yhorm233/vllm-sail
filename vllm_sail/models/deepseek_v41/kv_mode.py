@@ -3,8 +3,8 @@
 
 When ``uses_int8_w8a8(vllm_config)`` is True, use direct integer reads:
 SWA INT8/528B and ratio=2 compressed INT4/288B, regardless of NVFP4 switches.
-Otherwise retain SWA MXFP8/528B with compressed NVFP4/288B by default,
-or compressed MXFP8/528B when NVFP4 is explicitly disabled.
+非 INT8 权重默认保留 SWA 和压缩 KV 的 MXFP8/528B 编码；
+只有显式启用 NVFP4 时才使用压缩 NVFP4/288B。
 Device capability only validates gates; it neither selects the default KV
 encoding nor reuses another model's quantization state.
 """
@@ -26,4 +26,4 @@ def nvfp4_kv_enabled(vllm_config) -> bool:
         return False
     if ppu_envs.is_set("VLLM_SAIL_PPU_KV_NVFP4"):
         return bool(ppu_envs.VLLM_SAIL_PPU_KV_NVFP4)
-    return True
+    return False

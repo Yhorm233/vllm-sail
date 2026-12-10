@@ -265,6 +265,8 @@ def installed(monkeypatch, patch_utils_module):
     )
     module(BASE + ".compressor", rope_quant_insert=store)
     module(BASE + ".nvidia.prefill", dequantize_and_gather_k_cache=gather)
+    # 模拟 SAIL MegaAttention 在插件安装前捕获上游 gather。
+    module(PLUGIN + ".flash_mla_mega_attn", dequantize_and_gather_k_cache=gather)
     backend = type(
         "Backend",
         (),
@@ -456,8 +458,11 @@ def test_fp8_main_cache_decoding_does_not_enable_int8(
 
 @pytest.mark.parametrize("w8a8", [False, True])
 @pytest.mark.parametrize("record_bytes", [528, 288])
+@pytest.mark.parametrize(
+    "consumer_name", [BASE + ".nvidia.prefill", PLUGIN + ".flash_mla_mega_attn"]
+)
 def test_direct_integer_writer_gather_aliases_take_priority(
-    installed, w8a8, record_bytes
+    installed, w8a8, record_bytes, consumer_name
 ):
     state = installed
     if not w8a8:
@@ -467,7 +472,10 @@ def test_direct_integer_writer_gather_aliases_take_priority(
     writer = state.modules[BASE + ".compressor"].rope_quant_insert
     assert writer(0, 1, 2, cache, 4, 2) == "store810_int"
     assert state.calls[-1][2] == {"int4": record_bytes == 288}
-    consumer = state.modules[BASE + ".nvidia.prefill"].dequantize_and_gather_k_cache
+    consumer = state.modules[consumer_name].dequantize_and_gather_k_cache
+    assert consumer is state.patch.dequantize_and_gather_k_cache
+    state.patch._rebind_aliases()
+    assert state.modules[consumer_name].dequantize_and_gather_k_cache is consumer
     assert consumer(0, cache, 2, None, 4, 64, 3) == "gather810_int"
     assert state.calls[-2][0] == "register_v41_gather"
     with pytest.raises(ValueError, match="FNUZ"):
@@ -855,12 +863,23 @@ def test_early_late_import_and_idempotent_rebinding(installed):
         late.__dict__,
     )
     assert late.fused_indexer_q_rope_quant is state.patch.fused_indexer_q_rope_quant
+    mega = state.module(PLUGIN + ".flash_mla_mega_attn")
+    exec(
+        "from vllm.models.deepseek_v41.common.ops import dequantize_and_gather_k_cache",
+        mega.__dict__,
+    )
+    assert (
+        mega.dequantize_and_gather_k_cache is state.patch.dequantize_and_gather_k_cache
+    )
     state.patch._rebind_aliases()
     state.patch._rebind_aliases()
     other = object()
     state.modules[BASE + ".attention"].fused_indexer_q_rope_quant = other
     state.patch._rebind_aliases()
     assert state.modules[BASE + ".attention"].fused_indexer_q_rope_quant is other
+    mega.dequantize_and_gather_k_cache = other
+    state.patch._rebind_aliases()
+    assert mega.dequantize_and_gather_k_cache is other
 
 
 def test_patch_marker_metadata_and_duplicate_rejection(installed):

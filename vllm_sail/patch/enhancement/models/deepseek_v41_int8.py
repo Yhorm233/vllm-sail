@@ -206,7 +206,15 @@ _ALIASES = (
 
 def _rebind_aliases():
     for module_name, module in tuple(sys.modules.items()):
-        if module_name == _PREFIX or module_name.startswith(_PREFIX + "."):
+        # PPU MODIFICATION: begin
+        # SAIL MegaAttention 可能在插件安装前导入，也必须重绑定其捕获的上游别名。
+        is_v41_consumer = (
+            module_name == _PREFIX
+            or module_name.startswith(_PREFIX + ".")
+            or module_name == "vllm_sail.models.deepseek_v41.flash_mla_mega_attn"
+        )
+        # PPU MODIFICATION: end
+        if is_v41_consumer:
             for name, original, replacement in _ALIASES:
                 if getattr(module, name, None) is original:
                     patch(module_name, name, reason=REASON,

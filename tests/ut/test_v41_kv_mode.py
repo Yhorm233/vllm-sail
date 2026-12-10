@@ -78,7 +78,7 @@ def test_defaults_follow_weights_without_device_probe(modules, int8, cap):
     cfg = _config(int8)
     assert config.uses_int8_w8a8(cfg) is int8
     assert kv_mode.direct_int_kv_enabled(cfg) is int8
-    assert kv_mode.nvfp4_kv_enabled(cfg) is (not int8)
+    assert kv_mode.nvfp4_kv_enabled(cfg) is False
 
 
 def test_successive_models_do_not_share_quantization_decisions(monkeypatch):
@@ -86,18 +86,18 @@ def test_successive_models_do_not_share_quantization_decisions(monkeypatch):
     assert kv_mode.direct_int_kv_enabled(_config(False)) is False
     monkeypatch.setattr(config, "_int8_w8a8", False)
     assert kv_mode.direct_int_kv_enabled(_config(True)) is True
-    assert kv_mode.nvfp4_kv_enabled(_config(False)) is True
+    assert kv_mode.nvfp4_kv_enabled(_config(False)) is False
 
 
 @pytest.mark.parametrize(
     "field,value", [("expert_dtype", "fp4"), ("format", "float-quantized")]
 )
-def test_incomplete_integer_contract_uses_fp4(field, value):
+def test_incomplete_integer_contract_keeps_mxfp8_default(field, value):
     cfg = _config()
     cfg.model_config.hf_config.quantization_config[field] = value
     assert config.uses_int8_w8a8(cfg) is False
     assert kv_mode.direct_int_kv_enabled(cfg) is False
-    assert kv_mode.nvfp4_kv_enabled(cfg) is True
+    assert kv_mode.nvfp4_kv_enabled(cfg) is False
 
 
 @pytest.mark.parametrize("int8", [False, True])
@@ -109,7 +109,7 @@ def test_environment_cannot_override_integer_weight_routing(
     monkeypatch.setenv(switch, raw)
     cfg = _config(int8)
     assert kv_mode.direct_int_kv_enabled(cfg) is int8
-    nvfp4 = not int8 and (raw == "1" if switch.endswith("PPU_KV_NVFP4") else True)
+    nvfp4 = not int8 and raw == "1" and switch.endswith("PPU_KV_NVFP4")
     assert kv_mode.nvfp4_kv_enabled(cfg) is nvfp4
 
 
@@ -141,7 +141,7 @@ def test_removed_staging_switch_does_not_change_weight_default(
 ):
     monkeypatch.setenv(prefix + "_MEGA_ATTN_INT_KV_PACKED", "1")
     assert kv_mode.direct_int_kv_enabled(_config(int8)) is int8
-    assert kv_mode.nvfp4_kv_enabled(_config(int8)) is (not int8)
+    assert kv_mode.nvfp4_kv_enabled(_config(int8)) is False
 
 
 @pytest.mark.parametrize("int8", [False, True])

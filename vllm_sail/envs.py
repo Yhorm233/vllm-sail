@@ -608,15 +608,15 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         ),
     ),
     # INT8 W8A8 weights always use integer KV; this switch and its PPU aliases affect only non-INT8 weights.
-    # For non-INT8 weights, unset selects compressed NVFP4/288B; explicit 0 selects MXFP8/528B.
+    # 非 INT8 权重默认使用压缩 MXFP8/528B；NVFP4/288B 必须显式启用。
     # NVFP4 requires the main switch, 528B SWA main records, SM89 and sliding_window % 8 == 0.
     _bool_spec(
         "VLLM_SAIL_PPU_KV_NVFP4",
         section="DeepSeek V4.1",
         default=False,
         description=(
-            "Compressed KV encoding for non-INT8 W8A8 weights: unset or explicit `1` "
-            "selects NVFP4/288B; explicit `0` selects MXFP8/528B. Explicit SAIL values override "
+            "非 INT8 W8A8 权重的压缩 KV 编码：未设置或显式 `0` 使用 MXFP8/528B；"
+            "显式 `1` 启用 NVFP4/288B。Explicit SAIL values override "
             "PPU aliases. INT8 W8A8 weights always use integer KV regardless of this switch. "
             "NVFP4 requires `VLLM_SAIL_FUSED_NORM_ROPE_ATTN=1`, "
             "`VLLM_SAIL_PPU_KV_MXFP8=1`, Zhenwu-M890 (capability 8.9) "

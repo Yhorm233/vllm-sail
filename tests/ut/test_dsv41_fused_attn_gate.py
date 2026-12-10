@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -159,7 +160,38 @@ def gate(modules, monkeypatch):
         info_once=lambda msg, *a: logs.append((msg, a)),
         warning_once=lambda msg, *a: warnings.append((msg, a)),
     )
-    modules("torch", int8="int8")
+    probe_calls = []
+    allocations = []
+    synchronizations = []
+
+    class Tensor:
+        def __init__(self, shape, dtype, device):
+            self.shape, self.dtype, self.device = shape, dtype, device
+
+        def __setitem__(self, key, value):
+            pass
+
+    def allocate(shape, *, dtype, device):
+        shape = (shape,) if isinstance(shape, int) else shape
+        allocations.append((shape, dtype, device))
+        return Tensor(shape, dtype, device)
+
+    modules(
+        "torch",
+        int8="int8",
+        int32="int32",
+        float32="float32",
+        bfloat16="bfloat16",
+        device=lambda name, index: (name, index),
+        no_grad=nullcontext,
+        ones=allocate,
+        zeros=allocate,
+        cuda=SimpleNamespace(
+            current_device=lambda: 0,
+            device=lambda index: nullcontext(),
+            synchronize=lambda index: synchronizations.append(index),
+        ),
+    )
     modules("vllm.logger", init_logger=lambda name: logger)
     modules(
         "vllm.model_executor.layers.fusion.quant_activation",
@@ -255,11 +287,51 @@ def gate(modules, monkeypatch):
                 else _REAL_FIND_SPEC(name, *a, **k)
             ),
         )
-        if state == "api":
+        if state in (
+            "api",
+            "no-int8-prefill",
+            "no-int8-decode",
+            "no-packed-int8",
+            "wrong-int8-output",
+            "wrong-int8-shape",
+            "wrong-scale-shape",
+            "wrong-scale-dtype",
+            "wrong-output-device",
+        ):
+
+            def entry(name, **kwargs):
+                granularity = kwargs["num_per_channels"]
+                probe_calls.append((name, granularity, kwargs))
+                if (
+                    state == f"no-int8-{name}"
+                    or state == "no-packed-int8"
+                    and granularity == -32
+                ):
+                    raise RuntimeError("unsupported num_per_channels")
+                data = Tensor((1, 8, 4096), "int8", kwargs["q"].device)
+                if state == "wrong-int8-output":
+                    data.dtype = "bfloat16"
+                elif state == "wrong-int8-shape":
+                    data.shape = (1, 8, 512)
+                elif state == "wrong-output-device":
+                    data.device = ("cuda", 99)
+                packed = granularity == -32
+                scale = Tensor(
+                    (1, 8, 32 if packed else 1),
+                    "int32" if packed else "float32",
+                    kwargs["q"].device,
+                )
+                if state == "wrong-scale-shape":
+                    scale.shape = (1, 8, 2)
+                elif state == "wrong-scale-dtype":
+                    scale.dtype = "bfloat16"
+                return data, scale, None
+
             modules(
                 "flash_mla",
                 fused_norm_rope_attn_rope_cast=SimpleNamespace(
-                    prefill=object(), decode=object()
+                    prefill=lambda **kwargs: entry("prefill", **kwargs),
+                    decode=lambda **kwargs: entry("decode", **kwargs),
                 ),
             )
         elif state == "no-api":
@@ -284,6 +356,9 @@ def gate(modules, monkeypatch):
         set_capability=set_capability,
         set_wheel=set_wheel,
         set_weights=set_weights,
+        probe_calls=probe_calls,
+        allocations=allocations,
+        synchronizations=synchronizations,
         monkeypatch=monkeypatch,
     )
 
@@ -424,6 +499,77 @@ def test_direct_integer_gate_open(gate):
     gate.set_wheel("api")
     ok, report = gate.module.fused_gate(_config(tp=1))
     assert ok and "direct_int_kv=int8_swa_int4_ratio2" in report
+
+
+@pytest.mark.parametrize(
+    "state,stage",
+    [
+        ("no-int8-prefill", "prefill"),
+        ("no-int8-decode", "decode"),
+        ("no-packed-int8", "packed decode"),
+        ("wrong-int8-output", "prefill"),
+        ("wrong-int8-shape", "prefill"),
+        ("wrong-scale-shape", "prefill"),
+        ("wrong-scale-dtype", "prefill"),
+        ("wrong-output-device", "prefill"),
+    ],
+)
+def test_integer_startup_rejects_wheels_with_api_but_no_int8(gate, state, stage):
+    gate.set_weights(True)
+    gate.set_capability(SimpleNamespace(major=8, minor=0))
+    gate.set_wheel(state)
+    config = _config(tp=1)
+    ok, report = gate.module.fused_gate(config)
+    assert not ok and report.startswith("gate-wheel-int8:")
+    assert f"INT8 {stage} probe failed" in report
+    with pytest.raises(
+        ValueError, match="DIRECT_INT_KV startup rejected: gate-wheel-int8"
+    ):
+        gate.module.PPUDeepseekV4MegaAttnAttention(config)
+
+
+def test_integer_startup_probe_cached_by_entry_device_and_process(gate, monkeypatch):
+    gate.set_weights(True)
+    gate.set_capability(SimpleNamespace(major=8, minor=0))
+    gate.set_wheel("api")
+    config = _config(tp=1)
+    for _ in range(2):
+        assert gate.module.fused_gate(config)[0]
+    assert [(name, granularity) for name, granularity, _ in gate.probe_calls] == [
+        ("prefill", -4096),
+        ("decode", -4096),
+        ("decode", -32),
+    ]
+    assert gate.synchronizations == [0, 0, 0]
+    monkeypatch.setattr(gate.module.torch.cuda, "current_device", lambda: 1)
+    assert gate.module.fused_gate(config)[0]
+    assert gate.synchronizations[-3:] == [1, 1, 1]
+    pid = gate.module.os.getpid()
+    monkeypatch.setattr(gate.module.os, "getpid", lambda: pid + 1)
+    assert gate.module.fused_gate(config)[0]
+    gate.set_wheel("api")
+    assert gate.module.fused_gate(config)[0]
+    assert len(gate.probe_calls) == 12
+
+
+@pytest.mark.parametrize("cap", [(8, 0), (8, 9)])
+def test_float_default_keeps_mxfp8_without_device_probe(gate, cap):
+    gate.set_capability(SimpleNamespace(major=cap[0], minor=cap[1]))
+    gate.set_wheel("no-int8-prefill")
+    config = _config(tp=1, sliding_window=130)
+    ok, report = gate.module.fused_gate(config)
+    assert ok and "compressed_kv=mxfp8_528B" in report
+    layer = gate.module.PPUDeepseekV4MegaAttnAttention(config)
+    assert layer._nvfp4_kv is False and layer.compressed_bytes_per_token == 528
+    assert not gate.probe_calls and not gate.allocations
+
+
+def test_invalid_integer_topology_does_not_launch_probe(gate):
+    gate.set_weights(True)
+    gate.set_capability(SimpleNamespace(major=8, minor=0))
+    gate.set_wheel("api")
+    assert not gate.module.fused_gate(_config(heads=60))[0]
+    assert not gate.probe_calls and not gate.allocations
 
 
 def test_gate_env_switch_closes_first(gate) -> None:
@@ -595,6 +741,7 @@ def test_float_mxfp8_override_preserves_capability_and_output_scale_gates(
 @pytest.mark.parametrize("cap", [(8, 0), (8, 9)])
 def test_gate_nvfp4_requires_capability_89(gate, cap) -> None:
     """The 288B record is written with the e2m1 PTX conversion (8.9 only)."""
+    gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
     gate.set_capability(SimpleNamespace(major=cap[0], minor=cap[1]))
     gate.set_wheel("api")
     ok, report = gate.module.fused_gate(_config(sliding_window=128))
@@ -618,6 +765,7 @@ def test_gate_nvfp4_still_requires_the_mxfp8_swa_record(gate) -> None:
 
 @pytest.mark.parametrize("window", [8, 64, 128, 2048])
 def test_gate_nvfp4_accepts_topk_multiple_of_8(gate, window) -> None:
+    gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
     gate.set_wheel("api")
     ok, report = gate.module.fused_gate(_config(sliding_window=window))
     assert ok
@@ -626,6 +774,7 @@ def test_gate_nvfp4_accepts_topk_multiple_of_8(gate, window) -> None:
 
 @pytest.mark.parametrize("window", [1, 12, 130, 2050])
 def test_gate_nvfp4_rejects_topk_not_multiple_of_8(gate, window) -> None:
+    gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
     gate.set_wheel("api")
     ok, report = gate.module.fused_gate(_config(sliding_window=window))
     assert not ok
@@ -634,6 +783,7 @@ def test_gate_nvfp4_rejects_topk_not_multiple_of_8(gate, window) -> None:
 
 
 def test_gate_nvfp4_topk_check_reads_nested_text_config(gate) -> None:
+    gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
     gate.set_wheel("api")
     ok, report = gate.module.fused_gate(_config(nested=True, sliding_window=130))
     assert not ok
@@ -642,6 +792,7 @@ def test_gate_nvfp4_topk_check_reads_nested_text_config(gate) -> None:
 
 def test_gate_nvfp4_absent_window_does_not_close(gate) -> None:
     """Configs without sliding_window keep the pre-existing gate behaviour."""
+    gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
     gate.set_wheel("api")
     ok, _ = gate.module.fused_gate(_config())
     assert ok
@@ -666,6 +817,7 @@ def test_packed_kv_cache_dtype_is_fixed_at_construction(gate) -> None:
     assert integer.packed_kv_cache_dtype == integer.kv_cache_dtype == "fp8_ds_mla"
     gate.set_weights(False)
     gate.set_capability(SimpleNamespace(major=8, minor=9))
+    gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
     fp4 = cls(vllm_config=_config())
     assert fp4.packed_kv_cache_dtype == fp4.kv_cache_dtype == "nvfp4_ds_mla"
     # The switch affects only newly constructed non-INT8 layers; existing caches must not be reinterpreted.
@@ -694,7 +846,7 @@ def test_weight_default_drives_gate_and_parent_cache_allocation(gate, int8, cap)
     gate.set_wheel("api")
     ok, report = gate.module.fused_gate(config)
     cls = gate.module.PPUDeepseekV4MegaAttnAttention
-    supported = (int8 and cap == (8, 0)) or (not int8 and cap == (8, 9))
+    supported = not int8 or cap == (8, 0)
     if not supported:
         assert not ok
         reason = "gate-direct-int-cap:" if int8 else "gate-nvfp4-cap:"
@@ -705,16 +857,17 @@ def test_weight_default_drives_gate_and_parent_cache_allocation(gate, int8, cap)
     assert ok, report
     layer = cls(vllm_config=config)
     assert layer._direct_int_kv is int8
-    assert layer._nvfp4_kv is (not int8)
-    assert layer.compressed_bytes_per_token == 288
-    assert layer.packed_kv_cache_dtype == ("fp8_ds_mla" if int8 else "nvfp4_ds_mla")
+    assert layer._nvfp4_kv is False
+    assert layer.compressed_bytes_per_token == (288 if int8 else 528)
+    assert layer.packed_kv_cache_dtype == "fp8_ds_mla"
     assert getattr(layer.swa_cache_layer, "_direct_int_kv", False) is int8
     assert (
-        "direct_int_kv=int8_swa_int4_ratio2" if int8 else "compressed_kv=nvfp4_288B"
+        "direct_int_kv=int8_swa_int4_ratio2" if int8 else "compressed_kv=mxfp8_528B"
     ) in report
 
 
 def test_nvfp4_constructor_rejects_inconsistent_allocator(gate, monkeypatch):
+    monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
     cls = gate.module.PPUDeepseekV4MegaAttnAttention
     gate.set_wheel("api")
 
@@ -728,6 +881,7 @@ def test_nvfp4_constructor_rejects_inconsistent_allocator(gate, monkeypatch):
 
 
 def test_weight_selected_nvfp4_warns_about_accuracy_and_block_stride(gate) -> None:
+    gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
     cls = gate.module.PPUDeepseekV4MegaAttnAttention
     gate.set_wheel("api")
     cls(_config())
@@ -794,11 +948,11 @@ def test_decode_forensics_and_record_guard_are_wired() -> None:
 
 def test_ppu_class_contract(gate) -> None:
     cls = gate.module.PPUDeepseekV4MegaAttnAttention
-    # Non-INT8 weights use NVFP4; the backend metadata contract is unchanged.
+    # 非 INT8 权重默认使用 MXFP8，backend metadata 契约保持不变。
     assert cls.backend_cls is gate.module.DeepseekV4FlashMLABackend
     gate.set_wheel("api")
     instance = cls(_config())
-    assert instance.packed_kv_cache_dtype == "nvfp4_ds_mla"
+    assert instance.packed_kv_cache_dtype == "fp8_ds_mla"
     # v1.1 pins: per-32 packed UE8M0 recipe, no TMA-aligned scales.
     assert instance._einsum_recipe == (1, 1, 32)
     assert instance._tma_aligned_scales is False
@@ -1019,6 +1173,8 @@ def test_selector_weight_routing_never_silently_falls_back(
     monkeypatch.setattr(kv_mode, "uses_int8_w8a8", lambda cfg: cfg is config and int8)
     monkeypatch.setenv("VLLM_SAIL_FUSED_NORM_ROPE_ATTN", "1")
     monkeypatch.setenv("VLLM_SAIL_PPU_KV_MXFP8", "1")
+    if not int8:
+        monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "1")
     assert selector.select(config) is selector.classes.ppu_fused
     if failure == "gate":
         selector.gate_state["result"] = (False, "gate-cap: unsupported")
@@ -1063,15 +1219,17 @@ def test_selector_master_switches_keep_baseline_with_old_overrides(
 @pytest.mark.parametrize("int8", [False, True])
 @pytest.mark.parametrize("failure", ["gate", "foreign", "lora"])
 @pytest.mark.parametrize("prefix", ["VLLM_SAIL", "VLLM_PPU"])
+@pytest.mark.parametrize("raw", [None, "0"])
 def test_selector_nvfp4_off_keeps_float_fallback_but_not_integer_fallback(
-    selector, monkeypatch, int8, failure, prefix
+    selector, monkeypatch, int8, failure, prefix, raw
 ):
     from vllm_sail.models.deepseek_v41 import kv_mode
 
     monkeypatch.setattr(kv_mode, "uses_int8_w8a8", lambda cfg: int8)
     monkeypatch.setenv("VLLM_SAIL_FUSED_NORM_ROPE_ATTN", "1")
     monkeypatch.setenv("VLLM_SAIL_PPU_KV_MXFP8", "1")
-    monkeypatch.setenv(prefix + "_PPU_KV_NVFP4", "0")
+    if raw is not None:
+        monkeypatch.setenv(prefix + "_PPU_KV_NVFP4", raw)
     config = _config()
     assert selector.select(config) is selector.classes.ppu_fused
     expected = selector.classes.baseline
@@ -1304,8 +1462,8 @@ def test_gate_closes_floating_per_token_mode_on_sm80(gate) -> None:
     gate.monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", "1")
     ok, report = gate.module.fused_gate(_config())
     assert ok is False
-    # Non-INT8 weights select NVFP4; its hardware gate rejects SM80 first.
-    assert report.startswith("gate-nvfp4-cap:")
+    # 默认 MXFP8 可在 SM80 运行；显式浮点 per-token 输出仍要求 SM89。
+    assert report.startswith("gate-per-token-cap:")
     assert "8.9" in report
 
 

@@ -6,6 +6,32 @@ import pytest
 pytestmark = pytest.mark.ppu
 
 
+@pytest.mark.cap80
+def test_int8_flashmla_startup_capabilities():
+    """在真实 810E 上验证启动探测及缓存，不以入口存在或跳过作为通过证据。"""
+    import os
+
+    import torch
+    from flash_mla import fused_norm_rope_attn_rope_cast as api
+
+    from vllm_sail.models.deepseek_v41 import flash_mla_mega_attn as mega
+
+    mega._probe_int8_flashmla.cache_clear()
+    args = (api.prefill, api.decode, torch.cuda.current_device(), os.getpid())
+    ok, report = mega._probe_int8_flashmla(*args)
+    assert ok, report
+    assert mega._probe_int8_flashmla(*args) == (ok, report)
+    assert mega._probe_int8_flashmla.cache_info().hits == 1
+
+    # 模块提前导入后，插件安装必须修复其捕获的 gather；后续 prefill 用例验证数值。
+    import vllm_sail
+
+    vllm_sail.register_out_of_tree()
+    from vllm.models.deepseek_v41.common import ops
+
+    assert mega.dequantize_and_gather_k_cache is ops.dequantize_and_gather_k_cache
+
+
 @pytest.mark.parametrize("record_bytes", [528, 584])
 @pytest.mark.parametrize("tail_only", [False, True])
 @pytest.mark.parametrize("graph_replay", [False, True])
@@ -1002,6 +1028,7 @@ def test_direct_integer_prefill_to_int8_projection(ratio, heads, groups, monkeyp
         o_lora_rank=rank,
         _einsum_recipe=(1, 1, 32),
         _o_proj_block_size=32,
+        _uses_channelwise_o_proj=False,
         _use_int8_wo_a=lambda: True,
         rotary_emb=SimpleNamespace(cos_sin_cache=cs),
         scale=512**-0.5,
