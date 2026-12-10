@@ -2338,7 +2338,10 @@ def route_three_gears(
     force: bool = False,
     vllm_repo: Path | None = None,
 ) -> dict[str, Any]:
-    """Resolve gear, target SHA, and CPU/PPU execution plan."""
+    """Resolve gear, target SHA, and CPU/PPU execution plan.
+
+    ``active_pr_runs`` is accepted for backward compatibility and ignored.
+    """
     if requested_gear not in VALID_GEARS:
         raise ValueError(f"unsupported gear: {requested_gear!r}")
     pin = _require_sha1(verified_pin, "verified_pin")
@@ -2622,9 +2625,6 @@ def route_three_gears(
     ):
         run_ppu = False
         skip_reason = "allowlisted_non_ppu_changes"
-    elif active_pr_runs > 0 and not force:
-        run_ppu = False
-        skip_reason = "deferred_for_sail_pr_ci"
     else:
         run_ppu = True
         skip_reason = "none"
@@ -9815,7 +9815,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_route.add_argument("--changed-files-file", type=Path, default=None)
     p_route.add_argument("--changed-files-base-sha", default="")
     p_route.add_argument("--probe-history-file", type=Path, default=None)
-    p_route.add_argument("--active-pr-runs", type=int, default=0)
+    p_route.add_argument(
+        "--active-pr-runs", type=int, default=0, help="Ignored (backward compatibility)"
+    )
     p_route.add_argument("--vllm-repo", type=Path, default=None)
     p_route.add_argument("--force", action="store_true")
     p_route.add_argument("--github-output", type=Path, default=None)

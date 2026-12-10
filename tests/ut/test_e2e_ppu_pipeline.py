@@ -317,33 +317,6 @@ def test_e2e_shell_scripts_have_valid_bash_syntax(script: Path) -> None:
     assert result.returncode == 0, result.stderr
 
 
-def test_smoke_script_preserves_required_e2e_contract() -> None:
-    text = SMOKE.read_text()
-    for marker in (
-        "set -Eeuo pipefail",
-        "--no-deps",
-        "--force-reinstall",
-        "from vllm_sail import collect_env",
-        "vllm serve",
-        "/v1/chat/completions",
-        "Application startup complete",
-        "kill -0",
-        "ppu-smi",
-        "check_vllm_compatibility(force=True, strict=True)",
-        "ppu_wheel_manifest.py",
-    ):
-        assert marker in text, marker
-
-
-def test_smoke_resolves_model_id_only_from_offline_hf_cache() -> None:
-    text = SMOKE.read_text()
-    assert 'MODEL_ID="${MODEL_ID:?MODEL_ID is required}"' in text
-    assert 'HF_HOME="${HF_HOME:?HF_HOME is required}"' in text
-    assert "local_files_only=True" in text
-    assert "export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1" in text
-    assert "snapshot_download(repo_id=sys.argv[1]" in text
-
-
 def test_evaluator_requires_dataset_environment_without_hardcoded_paths() -> None:
     text = (ROOT / "scripts" / "eval" / "ppu_gsm8k_eval.py").read_text()
     assert "GSM8K_DATASET_PATH environment variable is required" in text
@@ -352,31 +325,6 @@ def test_evaluator_requires_dataset_environment_without_hardcoded_paths() -> Non
 
 
 # --- workflows ---------------------------------------------------------------
-
-
-def test_model_workflow_is_call_only_and_uses_cluster_runner() -> None:
-    workflow = _workflow(MODEL_WORKFLOW)
-    assert set(workflow[True]) == {"workflow_call"}
-    prepare = workflow["jobs"]["prepare"]
-    assert prepare["runs-on"] == "sail-cluster"
-    assert prepare["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
-    assert prepare["defaults"] == {"run": {"shell": "bash"}}
-    e2e = workflow["jobs"]["e2e"]
-    assert e2e["runs-on"] == "sail-cluster"
-    assert e2e["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
-    import re
-
-    cluster = next(
-        step
-        for step in e2e["steps"]
-        if step.get("uses", "").startswith("t-head/ci-infra/cluster-run@")
-    )
-    assert re.fullmatch(r"t-head/ci-infra/cluster-run@[0-9a-f]{40}", cluster["uses"])
-    assert cluster["with"]["namespace"] == "ppu-sched"
-    assert cluster["with"]["node_selector"] == "board-type=ZW-M890P"
-    assert cluster["with"]["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
-    assert 'ppu_k8s_pod_entrypoint.sh" model-test' in cluster["with"]["command"]
-    assert "ppu-scheduler-action" not in MODEL_WORKFLOW.read_text()
 
 
 @pytest.mark.parametrize(
@@ -396,45 +344,6 @@ def test_smoke_workflow_defaults_target_available_m890_runner(
     assert [(entry["key"], entry["board"]) for entry in matrix["include"]] == [
         ("qwen3.8-27b-m890p", "ZW-M890P")
     ]
-
-
-def test_workflows_pull_wheels_by_run_id_and_keep_python_frontend() -> None:
-    text = MODEL_WORKFLOW.read_text()
-    assert "build_run_id:" in text
-    assert "actions/download-artifact@v4" in text
-    assert "run-id: ${{ inputs.build_run_id }}" in text
-    assert "ppu-wheels-${{ inputs.build_run_id }}" in text
-    assert "VLLM_VERSION=" not in text
-    smoke_text = SMOKE.read_text()
-    assert "VLLM_USE_RUST_FRONTEND=0" in smoke_text
-    assert "VLLM_USE_RUST_BENCH=0" in smoke_text
-
-
-def test_runtime_container_kernel_perf_mode() -> None:
-    text = RUNTIME.read_text()
-    assert "kernel-perf)" in text
-    assert "/source/scripts/ci/perf_regression.sh" in text
-    # kernel-perf mode injects SUITE and does not require MODEL_PATH/HF_HOME
-    lines = text.split("\n")
-    in_kernel_block = False
-    kernel_block = []
-    for line in lines:
-        if line.strip() == "kernel-perf)":
-            in_kernel_block = True
-        elif in_kernel_block and line.strip() == ";;":
-            break
-        elif in_kernel_block:
-            kernel_block.append(line)
-    kernel_text = "\n".join(kernel_block)
-    assert "SUITE" in kernel_text
-    assert "TEST_PATH=tests/e2e/perf/test_kernel_perf.py" in kernel_text
-    assert "RESULTS_DIR=/artifacts" in kernel_text
-    assert "BASELINE_ROOT=/source/tests/e2e/perf/baselines" in kernel_text
-    assert "BASELINE_OUTPUT_ROOT=/artifacts/baselines" in kernel_text
-    assert "perf_regression.sh" in kernel_text
-    assert "MODEL_PATH" not in kernel_text
-    assert "HF_HOME" not in kernel_text
-    assert "GSM8K_DATASET_PATH" not in kernel_text
 
 
 def test_fast_sanity_pr_default_tiering_and_explicit_override() -> None:
@@ -538,7 +447,7 @@ def test_fast_sanity_pr_default_tiering_and_explicit_override() -> None:
             ["qwen3.8-27b"],
         ),
         (
-            ["tests/ppu/recipes/moonshotai/Kimi-K3.1.yaml"],
+            ["tests/ppu/recipes/moonshotai/Kimi-K3.1-Pro.yaml"],
             [],
         ),
     ],

@@ -177,7 +177,9 @@ scoring, including candidate masking. V4/V4.1 query producers use the selected
 operator's `weights_dtype` contract. The separate candidate-only
 `SparseMQAIndexer` path can be enabled for DeepSeek V4.1 on M890 with
 `--attention-config '{"indexer_sparse_logits":true,"indexer_kv_dtype":"mxfp4"}'`.
-It requires the SAIL DeepGEMM sparse APIs, the `deep_select==1.0.0` wheel,
+It requires the SAIL DeepGEMM sparse APIs from
+`deep_gemm==1.1.0+v1.1.0.ppu2.2.1`, the
+`deep_select==1.0.1+v1.0.1.ppu2.2.1` wheel,
 `VLLM_SAIL_USE_DEEPSELECT=1` (default), and top-k backend `auto` or
 `deep_select`. The candidate-source layer still uses dense scoring; later
 indexers score only its candidate blocks and return request-local token indices.

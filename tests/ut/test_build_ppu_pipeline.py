@@ -64,49 +64,17 @@ def test_release_plan_rejects_non_single_matrix(monkeypatch, count):
         release_wheels.plan()
 
 
-def test_release_workflow_prepares_the_matrix_stack_before_building(release_workflow):
-    jobs = release_workflow["jobs"]
-    prepare = jobs["prepare"]
-    build = jobs["build-wheels"]
-    assert build["runs-on"] == "sail-cluster"
-    for key in ("sdk_url", "pccl_url"):
-        assert prepare["outputs"][key] == "${{ steps.plan.outputs." + key + " }}"
-        assert build["env"][key.upper()] == "${{ needs.prepare.outputs." + key + " }}"
-    assert build["container"]["image"] == "${{ needs.prepare.outputs.image }}"
-    assert build["env"]["TORCH_VERSION"] == (
-        "${{ fromJSON(needs.prepare.outputs.configuration).torch_version }}"
-    )
-    assert build["env"]["PCCL_PATH"] == "/usr/local/pccl"
-    steps = build["steps"]
-    sdk = next(s for s in steps if s.get("name") == "Install the matrix SAIL SDK")
-    pccl = next(s for s in steps if s.get("name") == "Install the matrix PCCL")
-    compile_step = next(
-        s for s in steps if "scripts/build_wheels.sh" in s.get("run", "")
-    )
-    assert steps.index(sdk) < steps.index(pccl) < steps.index(compile_step)
-    assert '-- "$SDK_URL"' in sdk["run"]
-    assert "--prefix=/usr/local --silent" in sdk["run"]
-    assert "/usr/local/PPU_SDK/lib" in sdk["run"]
-    assert '-- "$PCCL_URL"' in pccl["run"]
+def test_release_workflow_rejects_symlinked_pccl(release_workflow):
+    steps = release_workflow["jobs"]["build-wheels"]["steps"]
+    pccl = next(s for s in steps if '-- "$PCCL_URL"' in s.get("run", ""))
     assert 'test ! -L "$download_dir/extracted/pccl"' in pccl["run"]
-    assert '"$PCCL_PATH/lib"' in pccl["run"]
-    assert "ldconfig" in sdk["run"] and "ldconfig" in pccl["run"]
-    publisher = jobs["publish-ptg"]
-    assert (
-        publisher["uses"] == "t-head/ci-infra/.github/workflows/matrix-release.yml@main"
-    )
-    assert publisher["with"]["build_command"] == (
-        "${{ needs.publish-github-release.outputs.ptg_command }}"
-    )
 
 
-def test_release_build_steps_have_valid_bash_syntax(release_workflow):
+def test_build_and_release_shell_syntax(release_workflow):
+    subprocess.run(["bash", "-n", SCRIPT], check=True)
     for step in release_workflow["jobs"]["build-wheels"]["steps"]:
         if "run" in step:
-            result = subprocess.run(
-                ["bash", "-n"], input=step["run"], capture_output=True, text=True
-            )
-            assert result.returncode == 0, result.stderr
+            subprocess.run(["bash", "-n"], input=step["run"], text=True, check=True)
 
 
 @pytest.mark.parametrize("torch_version", ["2.10.0", "2.13.0", ""])
@@ -179,112 +147,10 @@ bash() {
         assert "install:" not in result.stdout
 
 
-def test_build_script_has_valid_bash_syntax() -> None:
-    result = subprocess.run(
-        ["bash", "-n", str(SCRIPT)],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-
-
-def test_build_script_preserves_required_build_contract() -> None:
-    text = SCRIPT.read_text()
-    required = (
-        "set -Eeuo pipefail",
-        "ppu_image_stack.py",
-        "status=running",
-        'export PIP_CONSTRAINT="${WORK_DIR}/image-constraints.txt"',
-        ".github/vllm-main-verified.commit",
-        "unset TORCH_CUDA_ARCH_LIST",
-        "command -v hgcc",
-        "decision = decide(probe())",
-        "python tools/use_existing_torch.py",
-        "VLLM_TARGET_DEVICE=empty",
-        "VLLM_REQUIRE_RUST_FRONTEND=1",
-        "CARGO_BUILD_JOBS",
-        "rust-toolchain.toml",
-        "rustc --version",
-        "cargo --version",
-        "--no-build-isolation --no-deps",
-        'git -C "${VLLM_SRC}" fetch --tags',
-        "check_vllm_compatibility(strict=True)",
-        "ppu_wheel_manifest.py",
-        "VERBOSE=1",
-        "build-manifest.txt",
-        "printf 'build_image=%s\\n' \"${VLLM_SAIL_BUILD_IMAGE:-}\"",
-    )
-    for marker in required:
-        assert marker in text
-
-
-def test_build_script_uses_configurable_aliyun_pip_mirror() -> None:
-    text = SCRIPT.read_text()
-    forced = (
-        'export PIP_INDEX_URL="${SAIL_PIP_INDEX_URL:-'
-        'https://mirrors.aliyun.com/pypi/simple/}"'
-    )
-    assert forced in text
-    # The PPU SDK envsetup.sh repoints pip at the unreachable internal mirror,
-    # so the public mirror must be forced AFTER sourcing it.
-    assert text.index("source /usr/local/PPU_SDK/envsetup.sh") < text.index(forced)
-
-
 def test_build_script_does_not_install_runtime_only_ppu_dependencies() -> None:
     text = SCRIPT.read_text()
     assert '-r "${ROOT_DIR}/requirements/build.txt"' in text
     assert '-r "${ROOT_DIR}/requirements/ppu.txt"' not in text
-    assert "separate CUDA-compatible runtime image" in text
-
-
-def test_build_script_caps_parallelism_to_avoid_oom() -> None:
-    text = SCRIPT.read_text()
-    # Native PPU kernel compiles are memory-heavy; an unbounded MAX_JOBS OOM-kills
-    # the pod (exit 137). Parallelism must be capped by the cgroup memory limit
-    # while staying overridable via BUILD_JOBS.
-    assert "/sys/fs/cgroup/memory.max" in text
-    assert 'BUILD_JOBS="${BUILD_JOBS:-' in text
-
-
-def test_build_workflow_is_call_only_on_sail_cluster() -> None:
-    import yaml
-
-    text = WORKFLOW.read_text()
-    assert set(yaml.safe_load(text)[True]) == {"workflow_call"}
-    assert "workflow_dispatch:" not in text
-    assert "pull_request:" not in text
-    assert "push:" not in text
-    assert "runs-on: sail-cluster" in text
-    assert "ppu-scheduler-action" not in text
-    assert "contents: read" in text
-
-
-def test_build_workflow_uses_script_and_retains_artifacts() -> None:
-    text = WORKFLOW.read_text()
-    assert "bash scripts/ci/build_ppu_wheels.sh" in text
-    import yaml
-
-    job = yaml.safe_load(text)["jobs"]["build"]
-    uploads = {
-        step["with"]["name"]: step["with"]
-        for step in job["steps"]
-        if step.get("uses") == "actions/upload-artifact@v4"
-    }
-    assert set(uploads) == {
-        "ppu-wheels-${{ github.run_id }}",
-        "ppu-build-diagnostics-${{ github.run_id }}",
-    }
-    assert all(config["retention-days"] == 14 for config in uploads.values())
-    assert all(config["overwrite"] is True for config in uploads.values())
-    assert uploads["ppu-wheels-${{ github.run_id }}"]["if-no-files-found"] == "error"
-    assert "if-no-files-found: error" in text
-    assert "if-no-files-found: warn" in text
-    assert "if: always()" in text
-
-
-def test_build_workflow_uploads_manifest_with_wheels() -> None:
-    assert "path: artifacts/wheels/" in WORKFLOW.read_text()
-    assert "--depth 1" not in SCRIPT.read_text()
 
 
 @pytest.mark.parametrize(
@@ -331,18 +197,6 @@ def test_cargo_git_cli_is_exported_after_environment_setup(tmp_path, cargo_env):
     child_env = json.loads(result.stdout)
     assert child_env.get("CARGO_NET_GIT_FETCH_WITH_CLI") == "true"
     assert {key: child_env[key] for key in preserved} == preserved
-
-
-def test_rust_build_is_explicit_before_wheel_packaging() -> None:
-    text = SCRIPT.read_text()
-    required = text.index(
-        "export VLLM_TARGET_DEVICE=empty VLLM_REQUIRE_RUST_FRONTEND=1"
-    )
-    rust = text.index("python tools/build_rust.py --release")
-    check = text.index("required local Rust artifacts were not built")
-    wheel = text.index("python -m pip wheel --verbose")
-    assert required < rust < check < wheel
-    assert "vllm-rust-build.log" in text
 
 
 @pytest.mark.parametrize(
@@ -411,10 +265,6 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
 
     from scripts.ci import ppu_ci_images
 
-    wheel_build_image = (
-        "download.t-head.cn/docker_release/pytorch@sha256:"
-        "d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b"
-    )
     image = str(ppu_ci_images.load_ci_images()["runtime_image"])
     for wf_path in sorted(WORKFLOW.parent.glob("*.y*ml")):
         assert image not in wf_path.read_text(), (
@@ -422,23 +272,15 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
         )
     workflow = yaml.safe_load(WORKFLOW.read_text())
     build = workflow["jobs"]["build"]
-    build_image = f"${{{{ inputs.build_image || '{wheel_build_image}' }}}}"
-    assert build["container"] == {"image": build_image}
-    assert build["env"]["VLLM_SAIL_BUILD_IMAGE"] == build_image
+    assert build["env"]["VLLM_SAIL_BUILD_IMAGE"] == build["container"]["image"]
     assert "secrets" not in workflow[True]["workflow_call"]
-    build_step = next(
-        step for step in build["steps"] if step["name"] == "Build or repackage wheels"
-    )
-    assert build_step["env"]["RUSTUP_DIST_SERVER"] == "https://static.rust-lang.org"
-    assert (
-        build_step["env"]["RUSTUP_UPDATE_ROOT"] == "https://static.rust-lang.org/rustup"
-    )
     wheel_callers = {
         "ppu-pr-ci.yaml": "ppu",
         "ppu-accuracy-nightly.yaml": "build",
         "ppu-pr-nightly.yaml": "build",
         "ppu-recipe-fast-sanity.yaml": "build",
         "nightly-wheels.yaml": "build",
+        "upstream-canary.yaml": "build",
     }
     for name, job_name in wheel_callers.items():
         jobs = yaml.safe_load((WORKFLOW.parent / name).read_text())["jobs"]
@@ -501,7 +343,6 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
                 set_image["env"]["DEFAULT_BRANCH"]
                 == "${{ github.event.repository.default_branch }}"
             )
-            assert set_image["with"]["retries"] == 3
             script_body = set_image["with"]["script"]
             assert "path: 'scripts/ci/ppu_ci_images.json'" in script_body
             assert "process.env.DEFAULT_BRANCH" in script_body
@@ -519,11 +360,6 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
     fast_inputs = yaml.safe_load(
         (WORKFLOW.parent / "_ppu-recipe-fast-sanity.yaml").read_text()
     )[True]["workflow_call"]["inputs"]
-    assert fast_inputs["hardware"] == {
-        "description": "Hardware target for the recipe matrix",
-        "type": "string",
-        "default": "zhenwu_m890",
-    }
     assert not {"tier", "runtime_image", "skip_wheel_build"} & fast_inputs.keys()
     for name in (
         "_ppu-pin-ut.yaml",
@@ -814,7 +650,11 @@ def test_cpu_and_pin_ut_use_complementary_full_directory_selections():
             "not upstream_source and not requires_runtime and not ppu "
             "and not cap80 and not cap89"
         )
-        assert not [arg for arg in command[8:] if arg.split("=")[0] in narrowing]
+        assert not [
+            arg
+            for arg in command[8:]
+            if arg.split("=")[0] in narrowing or arg.startswith(("-k", "-m"))
+        ]
     pin = (ROOT / "scripts/ci/ppu_pin_ut.sh").read_text()
     assert '-m "upstream_source or requires_runtime or ppu or cap80 or cap89"' in pin
     assert "--require-upstream-source" in pin

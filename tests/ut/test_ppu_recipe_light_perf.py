@@ -28,25 +28,305 @@ def modules(monkeypatch):
     return ppu_recipe, ppu_recipe_light_perf
 
 
-def test_recipe_resolves_only_the_tp_prefill_command(tmp_path, modules):
-    recipe, runner = modules
-    policy = recipe._load_yaml(POLICY)
-    resolved = json.loads(
-        subprocess.check_output(
-            [
-                sys.executable,
-                "-B",
-                str(CI_DIR / "ppu_recipe.py"),
-                "resolve",
-                "--recipe",
-                str(ROOT / policy["recipe"]),
-                "--policy",
-                str(POLICY),
-                "--tier",
-                "light_perf",
+def _write_policy(root, recipe_module, kind):
+    policy = recipe_module._load_yaml(POLICY)
+    policy["tiers"].pop("model_sanity")
+    recipe_path = root / policy["recipe"]
+    recipe_path.parent.mkdir(parents=True)
+    recipe_doc = recipe_module._load_yaml(ROOT / policy["recipe"])
+    cases = [
+        "prefill_4k=4096",
+        "prefill_16k=16384",
+        "prefill_64k=65536",
+        "prefill_100k=102400",
+    ]
+    limits = {
+        "max_model_len": 102528,
+        "max_num_batched_tokens": 102528,
+        "max_num_seqs": 1,
+    }
+    if kind == "groups":
+        recipe_doc["presets"].pop("prefill_light_perf", None)
+        policy["tiers"]["light_perf"] = {
+            "groups": {"prefill": {**limits, "cases": cases}}
+        }
+    else:
+        recipe_doc["presets"]["prefill_light_perf"] = {
+            "hardware": "zhenwu_m890",
+            "select": {
+                "features": {
+                    "tool_calling": False,
+                    "reasoning": False,
+                    "spec_decoding": False,
+                }
+            },
+            "args": [
+                "--tokenizer-mode",
+                "deepseek_v41",
+                *[
+                    f"--{flag.replace('_', '-')}={value}"
+                    for flag, value in limits.items()
+                ],
             ],
-            text=True,
+            "command": [
+                "vllm",
+                "bench",
+                "forward",
+                "--routing",
+                "zipf",
+                "--exclude-sampler",
+                "--iters",
+                "2",
+                "--samples",
+                "3",
+                "--output-json",
+                "prefill.json",
+                *[token for case in cases for token in ("--case", case)],
+            ],
+        }
+        policy["tiers"]["light_perf"] = {"preset": "prefill_light_perf"}
+    recipe_path.write_text(yaml.safe_dump(recipe_doc))
+    policy_path = root / POLICY.relative_to(ROOT)
+    policy_path.parent.mkdir(parents=True)
+    policy_path.write_text(yaml.safe_dump(policy))
+    return recipe_path, policy_path
+
+
+def test_trusted_fast_sanity_accepts_both_light_perf_formats(tmp_path, modules):
+    import ppu_e2e_select
+
+    recipe, _ = modules
+    legacy, candidate = tmp_path / "legacy", tmp_path / "candidate"
+    _write_policy(legacy, recipe, "groups")
+    _write_policy(candidate, recipe, "preset")
+    for models in ("", POLICY.stem):
+        legacy_matrix = ppu_e2e_select.build_recipe_matrix(
+            models, "fast_sanity", repo_root=legacy
         )
+        assert legacy_matrix["include"]
+        assert (
+            ppu_e2e_select.build_recipe_matrix(
+                models, "fast_sanity", repo_root=candidate
+            )
+            == legacy_matrix
+        )
+    light_perf = ppu_e2e_select.build_recipe_matrix(
+        POLICY.stem, "light_perf", repo_root=candidate
+    )
+    assert light_perf["include"][0]["preset"] == "prefill_light_perf"
+
+
+def test_light_perf_policy_rejects_combined_formats(tmp_path, modules):
+    recipe, _ = modules
+    _, policy_path = _write_policy(tmp_path, recipe, "groups")
+    policy = recipe._load_yaml(policy_path)
+    policy["tiers"]["light_perf"]["preset"] = "prefill_light_perf"
+    with pytest.raises(recipe.ValidationError, match="exactly one of groups or preset"):
+        recipe.validate_policy_structure(
+            policy, context="test policy", base_dir=tmp_path
+        )
+
+
+@pytest.mark.parametrize(
+    "routing", [[], ["--routing", "auto"], ["--routing", "unknown"]]
+)
+def test_forward_command_requires_concrete_routing(modules, routing):
+    recipe, _ = modules
+    command = [
+        "vllm",
+        "bench",
+        "forward",
+        "--case",
+        "probe=128",
+        "--output-json",
+        "prefill.json",
+        *routing,
+    ]
+    with pytest.raises(
+        recipe.ValidationError, match="--routing must explicitly select"
+    ):
+        recipe._validate_forward_command(command, context="prefill_light_perf")
+
+
+@pytest.mark.parametrize(
+    "options, error",
+    [
+        (["--iters", "--samples", "5"], "--iters must be a positive integer"),
+        (["--iters", "1.5"], "--iters must be a positive integer"),
+        (["--iters=0"], "--iters must be a positive integer"),
+        (["--samples", "-2"], "--samples must be a positive integer"),
+        (["--samples", "many"], "--samples must be a positive integer"),
+        (["--seed", "-1"], "--seed must be a non-negative integer"),
+        (["--seed", "0.5"], "--seed must be a non-negative integer"),
+        (["--kv-len-jitter", "1"], "--kv-len-jitter must be in"),
+        (["--kv-len-jitter", "NaN"], "--kv-len-jitter must be in"),
+        (["--exclude-sampler", "true"], "--exclude-sampler takes no value"),
+    ],
+)
+def test_forward_command_rejects_invalid_options(modules, options, error):
+    recipe, _ = modules
+    command = [
+        "vllm",
+        "bench",
+        "forward",
+        "--case",
+        "probe=128",
+        "--output-json",
+        "prefill.json",
+        "--routing",
+        "zipf",
+        *options,
+    ]
+    with pytest.raises(recipe.ValidationError, match=error):
+        recipe._validate_forward_command(command, context="prefill_light_perf")
+
+
+@pytest.mark.parametrize("routing", ["real", "balanced", "zipf"])
+def test_forward_command_accepts_explicit_routing_and_fractional_jitter(
+    modules, routing
+):
+    recipe, _ = modules
+    recipe._validate_forward_command(
+        [
+            "vllm",
+            "bench",
+            "forward",
+            "--case",
+            "probe=128",
+            "--output-json",
+            "prefill.json",
+            "--routing",
+            routing,
+            "--kv-len-jitter",
+            "0.25",
+            "--seed",
+            "0",
+        ],
+        context="prefill_light_perf",
+    )
+
+
+@pytest.mark.parametrize(
+    "tier, preset, error",
+    [
+        ("fast_sanity", "prefill_light_perf", "requires a vllm serve preset"),
+        ("light_perf", "prefill", "requires a vllm bench forward preset"),
+    ],
+)
+def test_invalid_tier_preset_combinations(tmp_path, modules, tier, preset, error):
+    recipe, _ = modules
+    recipe_path, _ = _write_policy(tmp_path, recipe, "preset")
+    with pytest.raises(recipe.ValidationError, match=error):
+        recipe.resolve_recipe(recipe_path, preset=preset, tier=tier)
+
+
+@pytest.mark.parametrize(
+    "flag, value",
+    [
+        ("--max-model-len", "0"),
+        ("--max-num-batched-tokens", "-1"),
+        ("--max-num-seqs", "0"),
+    ],
+)
+def test_forward_preset_requires_positive_engine_limits(tmp_path, modules, flag, value):
+    recipe, _ = modules
+    recipe_path, _ = _write_policy(tmp_path, recipe, "preset")
+    doc = recipe._load_yaml(recipe_path)
+    doc["presets"]["prefill_light_perf"]["args"].append(f"{flag}={value}")
+    recipe_path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(recipe.ValidationError, match=f"requires a positive {flag}"):
+        recipe.resolve_recipe(recipe_path, preset="prefill_light_perf")
+
+
+def test_required_parser_validation_uses_complete_forward_argv(
+    tmp_path, modules, monkeypatch
+):
+    recipe, _ = modules
+    recipe_path, _ = _write_policy(tmp_path, recipe, "preset")
+    resolved = recipe.resolve_recipe(recipe_path, preset="prefill_light_perf")
+    serve_parser = Mock()
+    forward_parser = argparse.ArgumentParser(add_help=False)
+    for flag, value, _ in recipe._parse_flag_entries(resolved["flags"]):
+        forward_parser.add_argument(
+            flag, action="store_true" if value is None else "store"
+        )
+    forward_parser.add_argument("--model", required=True)
+    forward_parser.add_argument("--case", action="append", required=True)
+    forward_parser.add_argument("--output-json", required=True)
+    forward_parser.add_argument("--routing", choices=["zipf"])
+    forward_parser.add_argument("--exclude-sampler", action="store_true")
+    forward_parser.add_argument("--iters", type=int)
+    forward_parser.add_argument("--samples", type=int)
+    parse_forward = Mock(wraps=forward_parser.parse_args)
+    monkeypatch.setattr(forward_parser, "parse_args", parse_forward)
+    build_forward = Mock(return_value=forward_parser)
+    monkeypatch.setattr(recipe, "_build_vllm_forward_parser", build_forward)
+    validate_flags = recipe.validate_flags_with_parser
+
+    def check(parser, flags, *, context, subcommand):
+        if parser is serve_parser:
+            assert subcommand == "serve"
+            assert "--case" not in flags
+            assert "--output-json" not in flags
+        else:
+            validate_flags(parser, flags, context=context, subcommand=subcommand)
+
+    monkeypatch.setattr(recipe, "validate_flags_with_parser", check)
+    report = recipe.validate_paths(
+        [recipe_path], vllm_parser_mode="required", parser=serve_parser
+    )
+    assert report["parser_checked"] and report["checked_flag_sets"] > 1
+    build_forward.assert_called_once_with()
+    parse_forward.assert_called_once_with(resolved["argv"][3:])
+
+    doc = recipe._load_yaml(recipe_path)
+    doc["presets"]["prefill_light_perf"]["select"]["features"]["tool_calling"] = True
+    recipe_path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(
+        recipe.ValidationError,
+        match=r"unknown vLLM bench forward flag '--enable-auto-tool-choice'",
+    ):
+        recipe.validate_paths(
+            [recipe_path], vllm_parser_mode="required", parser=serve_parser
+        )
+
+
+def test_matrix_and_diff_display_preset_benchmarks(tmp_path, modules, monkeypatch):
+    import ppu_e2e_select
+
+    recipe, _ = modules
+    legacy_root, preset_root = tmp_path / "legacy", tmp_path / "preset"
+    _write_policy(legacy_root, recipe, "groups")
+    recipe_path, policy_path = _write_policy(preset_root, recipe, "preset")
+    resolved = recipe.resolve_recipe(
+        recipe_path, policy_path=policy_path, base_dir=preset_root, tier="light_perf"
+    )
+    for root in (legacy_root, preset_root):
+        monkeypatch.setattr(recipe, "REPO_ROOT", root)
+        monkeypatch.setattr(ppu_e2e_select, "REPO_ROOT", root)
+        docs = recipe.render_ci_matrix_markdown(base_dir=root / "tests/ppu")
+        if root == preset_root:
+            header = "## Lightweight performance presets (`light_perf`)"
+            perf, catalog = docs.split(header)[1].split("## Registered Serving Presets")
+            assert "vllm bench forward" in perf
+            assert "--case prefill_100k=102400" in perf
+            assert "prefill_light_perf" not in catalog
+        else:
+            assert "vllm bench forward" not in docs
+        entries = recipe._collect_resolved_diff_entries(root, strict=True)
+        perf_key = ("policy", f"{POLICY.stem}:light_perf")
+        if root == preset_root:
+            assert entries[perf_key]["argv"] == resolved["argv"]
+        else:
+            assert perf_key not in entries
+
+
+def test_legacy_recipe_resolves_only_the_tp_prefill_command(tmp_path, modules):
+    recipe, runner = modules
+    recipe_path, policy_path = _write_policy(tmp_path, recipe, "groups")
+    policy = recipe._load_yaml(policy_path)
+    resolved = recipe.resolve_recipe(
+        recipe_path, policy_path=policy_path, base_dir=tmp_path, tier="light_perf"
     )
     commands = runner.commands(
         resolved, policy["tiers"]["light_perf"]["groups"], tmp_path, tmp_path
@@ -154,25 +434,48 @@ def test_result_validation_and_comparison(tmp_path, modules, routing):
     }
 
 
-@pytest.mark.parametrize("routing", ["zipf", "balanced"])
-def test_run_measures_when_torch_fingerprint_differs(
-    tmp_path, monkeypatch, modules, routing
+@pytest.mark.parametrize(
+    "kind, routing, capture",
+    [
+        ("groups", "zipf", False),
+        ("groups", "balanced", False),
+        ("preset", "zipf", False),
+        ("preset", "zipf", True),
+    ],
+)
+def test_run_light_perf_with_both_policy_formats(
+    tmp_path, monkeypatch, modules, kind, routing, capture
 ):
     recipe, runner = modules
-    policy = recipe._load_yaml(POLICY)
+    source = tmp_path / "source"
+    recipe_path, policy_path = _write_policy(source, recipe, kind)
+    monkeypatch.setattr(recipe, "REPO_ROOT", source)
     baseline = json.loads(BASELINE.read_text())
+    baseline["config"] = {"sdk_sha256": "e" * 64, "torch_sha256": "d" * 64}
+    for metric in baseline["metrics"].values():
+        metric["cv"] = 0
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
-    for name in baseline["config"]["checkpoint_files_sha256"]:
+    for name in (
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "model.safetensors.index.json",
+    ):
         (checkpoint / name).write_bytes(b"{}\n")
     baseline_path = tmp_path / BASELINE.relative_to(ROOT)
     baseline_path.parent.mkdir(parents=True)
-    runner.write_json(baseline_path, baseline)
-    runner.write_json(tmp_path / "provenance.json", baseline["provenance"])
+    if not capture:
+        runner.write_json(baseline_path, baseline)
+    runner.write_json(tmp_path / "provenance.json", {"commits": {}})
     image_stack = tmp_path / "image-stack.json"
     runner.write_json(
         image_stack,
         {"sdk_sha256": baseline["config"]["sdk_sha256"], "torch_sha256": "f" * 64},
+    )
+
+    resolved = recipe.resolve_recipe(
+        recipe_path, policy_path=policy_path, tier="light_perf", model_dir=checkpoint
     )
 
     def add_forward_args(parser):
@@ -181,6 +484,16 @@ def test_run_measures_when_torch_fingerprint_differs(
             choices.append("zipf")
             parser.add_argument("--exclude-sampler", action="store_true")
         parser.add_argument("--routing", choices=choices)
+        if kind == "preset":
+            for flag, value, _ in recipe._parse_flag_entries(resolved["flags"]):
+                parser.add_argument(
+                    flag, action="store_true" if value is None else "store"
+                )
+            parser.add_argument("--model")
+            parser.add_argument("--iters", type=int)
+            parser.add_argument("--samples", type=int)
+            parser.add_argument("--case", action="append")
+            parser.add_argument("--output-json")
 
     imports = {
         "torch": SimpleNamespace(
@@ -194,6 +507,7 @@ def test_run_measures_when_torch_fingerprint_differs(
         "vllm.platforms": SimpleNamespace(
             current_platform=SimpleNamespace(is_ppu=lambda: True)
         ),
+        "vllm.plugins": SimpleNamespace(load_general_plugins=lambda: None),
         "vllm.benchmarks.forward.main": SimpleNamespace(add_cli_args=add_forward_args),
         "vllm.utils.argparse_utils": SimpleNamespace(
             FlexibleArgumentParser=argparse.ArgumentParser
@@ -209,15 +523,14 @@ def test_run_measures_when_torch_fingerprint_differs(
     launch = Mock()
     monkeypatch.setattr(runner, "ROOT", tmp_path)
     monkeypatch.setattr(runner, "run_benchmark", launch)
-    monkeypatch.setattr(
-        runner, "read_measurements", lambda *_, **__: baseline["metrics"]
-    )
+    measurements = Mock(return_value=baseline["metrics"])
+    monkeypatch.setattr(runner, "read_measurements", measurements)
     args = SimpleNamespace(
-        recipe=ROOT / policy["recipe"],
-        policy=POLICY,
+        recipe=recipe_path,
+        policy=policy_path,
         results_dir=tmp_path / "results",
         image_stack=image_stack,
-        capture_baseline=False,
+        capture_baseline=capture,
         local_checkpoint=None,
     )
     assert runner.run(args) == 0
@@ -225,8 +538,30 @@ def test_run_measures_when_torch_fingerprint_differs(
     command = launch.call_args.args[0]
     assert command[command.index("--routing") + 1] == routing
     assert ("--exclude-sampler" in command) == (routing == "zipf")
+    if kind == "preset":
+        assert command[command.index("--no-python") + 1 :] == resolved["argv"]
+        assert launch.call_args.kwargs["cwd"] == args.results_dir
+    else:
+        assert runner.VLLM_CLI_MODULE in command
+    measurements.assert_called_once_with(
+        args.results_dir / "prefill.json",
+        dict.fromkeys(baseline["metrics"], []),
+        8,
+        routing=routing,
+        sample_count=6 if kind == "preset" else 100,
+    )
     summary = json.loads((args.results_dir / "summary.json").read_text())
     assert summary["status"] == "pass"
+    if capture:
+        captured = json.loads((args.results_dir / baseline_path.name).read_text())
+        assert captured == {
+            "schema_version": 1,
+            "metrics": {
+                name: {"median_us": metric["median_us"]}
+                for name, metric in baseline["metrics"].items()
+            },
+        }
+        return
     assert {"checkpoint_files_sha256", "torch_sha256"} <= set(
         summary["config_mismatch"]
     )
@@ -271,12 +606,34 @@ def test_light_perf_regression_threshold(
     )
 
 
+@pytest.mark.parametrize("median,status", [(105, "PASS"), (106, "FAIL")])
+def test_light_perf_assesses_latency_only_baseline(modules, median, status):
+    _, runner = modules
+    baseline = {"schema_version": 1, "metrics": {"prefill_4k": {"median_us": 100}}}
+    current = {
+        "schema_version": 1,
+        "config": {"torch_sha256": "current"},
+        "metrics": {"prefill_4k": {"median_us": median, "cv": 0}},
+    }
+    report = runner.assess(current, baseline)
+    assert report["cases"][0]["status"] == status
+    assert report["status"] == status.lower()
+    assert report["failure_reason"] == (
+        "not_applicable" if status == "PASS" else "light_perf_regression"
+    )
+    assert "config_mismatch" not in report
+
+
 def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, modules):
     _, runner = modules
     from ppu_notify_nightly import collect
     from ppu_notify_summary import JobExecution, make_payload
 
     baseline = json.loads(BASELINE.read_text())
+    baseline["config"] = {"torch_sha256": "baseline"}
+    baseline["metrics"] = {
+        name: {**metric, "cv": 0} for name, metric in baseline["metrics"].items()
+    }
     baseline_us = baseline["metrics"]["prefill_16k"]["median_us"]
     current = {
         **baseline,
