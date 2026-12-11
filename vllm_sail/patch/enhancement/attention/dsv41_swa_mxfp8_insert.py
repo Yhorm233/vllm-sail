@@ -145,9 +145,7 @@ def _fused_qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata):
 
     # -- KV half -----------------------------------------------------------
     # PPU MODIFICATION: begin
-    rows = write_swa_kv(
-        cache_kv, kv_cache, cache_slots, cache_positions, cos_sin_cache
-    )
+    rows = write_swa_kv(cache_kv, kv_cache, cache_slots, cache_positions, cos_sin_cache)
     # PPU MODIFICATION: end
 
     global _logged

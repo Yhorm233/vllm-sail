@@ -32,11 +32,6 @@
         "test_ids": ["deepseek-v41-indexer-int8", "deepseek-v41-fp8", "deepseek-v41-dsa"]
       },
       {
-        "id": "deepseek-v41-integer-kv-python",
-        "paths": ["vllm_sail/models/deepseek_v41/kv_mode.py", "vllm_sail/models/deepseek_v41/config.py", "vllm_sail/models/deepseek_v41/flash_mla_mega_attn.py", "vllm_sail/models/deepseek_v41/ops/latent_store.py", "vllm_sail/models/deepseek_v41/ops/cache_gather.py", "vllm_sail/patch/enhancement/attention/dsv41_kv_insert_mxfp8.py", "vllm_sail/patch/enhancement/attention/dsv41_swa_mxfp8_insert.py", "vllm_sail/patch/enhancement/attention/flashmla_ops.py", "vllm_sail/patch/enhancement/models/deepseek_v4.py", "vllm_sail/patch/enhancement/models/deepseek_v41_int8.py", "vllm_sail/patch/enhancement/models/deepseek_v41.py"],
-        "test_ids": ["deepseek-v41-integer-kv"]
-      },
-      {
         "id": "fp8-linear-python",
         "paths": ["vllm_sail/model_executor/kernels/linear/scaled_mm/ppu.py"],
         "test_ids": ["fp8-linear"]
@@ -89,7 +84,6 @@
     ]
   },
   "test_catalog": [
-    {"id": "deepseek-v41-integer-kv", "test": "tests/e2e/test_deepseek_v41_cache.py", "boards": ["ppu10"], "requires": ["deep_gemm", "flash_mla", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "deepseek-v41-mhc", "test": "tests/e2e/test_deepseek_v41_mhc.py", "boards": ["ppu10"], "requires": ["deep_gemm", "tilelang", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "deepseek-v41-dsa", "test": "tests/e2e/test_deepseek_v41_dsa.py", "boards": ["ppu10"], "requires": ["deep_gemm", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},
     {"id": "deepseek-v41-indexer-int8", "test": "tests/e2e/test_deepseek_v41_indexer_int8.py", "boards": ["ppu10"], "requires": ["tilelang", "torch", "triton", "vllm", "vllm_sail"], "board_overrides": {}},

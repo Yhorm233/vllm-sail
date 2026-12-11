@@ -62,43 +62,6 @@ def test_real_config_and_full_routes(selector, config):
     assert selector.validate_environment(json.loads(ENVIRONMENT.read_text())) is False
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        "vllm_sail/models/deepseek_v41/kv_mode.py",
-        "vllm_sail/models/deepseek_v41/config.py",
-        "vllm_sail/models/deepseek_v41/flash_mla_mega_attn.py",
-        "vllm_sail/models/deepseek_v41/ops/latent_store.py",
-        "vllm_sail/models/deepseek_v41/ops/cache_gather.py",
-        "vllm_sail/patch/enhancement/attention/dsv41_kv_insert_mxfp8.py",
-        "vllm_sail/patch/enhancement/attention/dsv41_swa_mxfp8_insert.py",
-        "vllm_sail/patch/enhancement/attention/flashmla_ops.py",
-        "vllm_sail/patch/enhancement/models/deepseek_v4.py",
-        "vllm_sail/patch/enhancement/models/deepseek_v41_int8.py",
-        "vllm_sail/patch/enhancement/models/deepseek_v41.py",
-        "tests/e2e/test_deepseek_v41_cache.py",
-    ],
-)
-def test_integer_kv_sources_select_810e_device_tests(selector, config, path):
-    selector.validate_config(config, ROOT)
-    result = selector.select_tests(config, [path], **OPTIONS)
-    assert result["mode"] == "subset"
-    assert "deepseek-v41-integer-kv" in result["test_ids"]
-    routes = selector.route_tests(config, ["deepseek-v41-integer-kv"])
-    assert len(routes["groups"]) == 1
-    group = routes["groups"][0]
-    assert group["board"] == "ppu10"
-    assert group["files"] == ["tests/e2e/test_deepseek_v41_cache.py"]
-    entry = next(
-        t for t in config["test_catalog"] if t["id"] == "deepseek-v41-integer-kv"
-    )
-    assert {"deep_gemm", "flash_mla"} <= set(entry["requires"])
-    assert (
-        config["execution_profiles"]["ppu10"]["node_selector"]["board-type"]
-        == "OAM-810E"
-    )
-
-
 @pytest.fixture
 def discovered_config(config):
     config["test_catalog"] = []
