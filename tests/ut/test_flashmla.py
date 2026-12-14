@@ -186,6 +186,12 @@ def test_sparse_backend_import_registers_fp8_patch(modules, patch_utils_module):
         def _fp8_flash_mla_kernel(self, *args, **kwargs):
             pass
 
+        # The strict (no allow_missing) BF16 small-head patch binds this
+        # pinned-upstream hook at install; the stub models the pinned
+        # mainline where it exists.
+        def _should_use_bf16_small_head_kernel(self, *args, **kwargs):
+            return False
+
     original = Impl._fp8_flash_mla_kernel
     modules("torch")
     modules("vllm.platforms", current_platform=SimpleNamespace(is_ppu=lambda: True))
