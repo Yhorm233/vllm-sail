@@ -232,6 +232,26 @@ def test_megamoe_targets_and_inherited_interfaces_exist_in_main(upstream_source_
     definition(upstream_model, "DeepseekV4MoE._init_mega_moe_experts")
 
 
+@pytest.mark.parametrize("epsilon", [0.0, 1e-6])
+def test_megamoe_rejects_fused_post_expert_norm(epsilon):
+    init = function(_MEGAMOE_IMPL, f"{_MEGAMOE_CLASS}.__init__", {})
+    assert inspect.signature(init).parameters["post_expert_norm_eps"].default is None
+    with pytest.raises(NotImplementedError, match="fused post-expert norm"):
+        init(
+            SimpleNamespace(),
+            SimpleNamespace(),
+            num_experts=1,
+            num_local_experts=1,
+            experts_start_idx=0,
+            top_k=1,
+            hidden_size=128,
+            intermediate_size=128,
+            activation="silu",
+            weight_format=0,
+            post_expert_norm_eps=epsilon,
+        )
+
+
 @pytest.mark.upstream_source
 @pytest.mark.parametrize("method", ["__init__", "forward", "weight_loader"])
 def test_megamoe_signatures_accept_upstream_keywords(upstream_source_root, method):

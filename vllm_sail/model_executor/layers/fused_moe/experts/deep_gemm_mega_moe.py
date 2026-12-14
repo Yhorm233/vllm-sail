@@ -54,7 +54,12 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
         max_num_tokens=None,
         prefix="",
         l2_input_scale=None,
+        post_expert_norm_eps=None,
     ):
+        if post_expert_norm_eps is not None:
+            raise NotImplementedError(
+                "SAIL MegaMoE does not support fused post-expert norm."
+            )
         if (
             weight_format == MEGA_MOE_MXFP4
             and resolve_expert_dtype(vllm_config) == "int8"

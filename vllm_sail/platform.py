@@ -8,7 +8,7 @@ infrastructure wholesale. Only genuine PPU differences are overridden.
 
 Deliberately inherited from ``NvmlCudaPlatform`` (do not re-implement):
 ``set_device``, ``get_current_memory_usage``, ``get_vit_attn_backend``,
-``get_punica_wrapper``, ``get_device_communicator_cls``, ``supports_fp8``,
+``get_device_communicator_cls``, ``supports_fp8``,
 ``opaque_attention_op``, ``get_static_graph_wrapper_cls``,
 ``stateless_init_device_torch_dist_pg``, ``device_count``,
 ``check_if_supports_dtype``, ``insert_blocks_to_device``,
@@ -186,10 +186,27 @@ class PPUPlatform(NvmlCudaPlatform):
         register into them so every ``vllm/_custom_ops.py`` wrapper resolves
         with no patching. See ``docs/developer_guide/kernels.md``.
         """
+        from vllm_sail import _custom_ops as sail_ops
         from vllm_sail import native
 
         native.install()
+        sail_ops.ensure_lora_ops_initialized()
         super().import_kernels()
+
+    @classmethod
+    def pre_register_and_update(cls, parser=None) -> None:
+        from vllm_sail import _custom_ops as sail_ops
+
+        sail_ops.ensure_lora_ops_initialized()
+        super().pre_register_and_update(parser)
+
+    @classmethod
+    def get_punica_wrapper(cls) -> str:
+        from vllm_sail import _custom_ops as sail_ops
+
+        if sail_ops.ensure_lora_ops_initialized():
+            return "vllm_sail.lora.punica_ppu.PunicaWrapperPPU"
+        return super().get_punica_wrapper()
 
     @classmethod
     def get_valid_backends(

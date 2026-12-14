@@ -2205,7 +2205,7 @@ def test_recipe_public_flag_controls_callers_and_gate(build_jobs, enabled):
             "light_perf:typo",
             "true",
             None,
-            "Unknown light perf policy",
+            "unknown recipe policy key",
         ),
         ("workflow_dispatch", "glm-5.3-mxfp4-tp4", "true", None, "Use recipe:"),
         ("workflow_dispatch", "glm-5.3", "true", None, "Use recipe:"),
@@ -2250,6 +2250,7 @@ def test_accuracy_nightly_routes_selected_models(
         "vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'" in jobs["recipe-model-sanity"]["if"]
     )
     recipe_enabled = enabled.lower() == "true"
+    scheduled_recipe_enabled = event == "schedule" and recipe_enabled
     script = selector["run"].replace("python3 -", f'"{sys.executable}" -', 1)
     result = run_shell(
         script,
@@ -2259,9 +2260,10 @@ def test_accuracy_nightly_routes_selected_models(
             **os.environ,
             "MODELS": models,
             "RECIPE_PUBLIC_ENABLED": enabled,
-            "SCHEDULED_RECIPE_ENABLED": str(
-                event == "schedule" and recipe_enabled
-            ).lower(),
+            "SCHEDULED_RECIPE_ENABLED": str(scheduled_recipe_enabled).lower(),
+            "SCHEDULED_LIGHT_PERF_ENABLED": selector["env"][
+                "SCHEDULED_LIGHT_PERF_ENABLED"
+            ],
         },
     )
     assert jobs["build"]["needs"] == "select"
@@ -2295,7 +2297,7 @@ def test_accuracy_nightly_routes_selected_models(
         "needs.resolve-image.result": "skipped",
         "needs.select.outputs.recipe_models": values.get("recipe_models", ""),
         "needs.select.outputs.run_recipe": values.get("run_recipe", "false"),
-        "needs.select.outputs.run_light_perf": values.get("run_light_perf", ""),
+        "needs.select.outputs.light_perf_models": values.get("light_perf_models", ""),
     }
     context.update(
         {
@@ -2326,8 +2328,16 @@ def test_accuracy_nightly_routes_selected_models(
             is False
         )
     assert "accuracy" not in jobs
-    assert bool(expression(jobs["recipe-light-perf"]["if"], context)) == (
-        models.strip() == "light_perf:deepseek-v4.1-flash"
+    light_perf = jobs["recipe-light-perf"]
+    assert (
+        light_perf["with"]["models"] == "${{ needs.select.outputs.light_perf_models }}"
+    )
+    expect_light_perf = (
+        scheduled_recipe_enabled or models.strip() == "light_perf:deepseek-v4.1-flash"
+    )
+    assert bool(expression(light_perf["if"], context)) == expect_light_perf
+    assert values.get("light_perf_models", "") == (
+        "deepseek-v4.1-flash" if expect_light_perf else ""
     )
     if recipe_slugs is not None:
         selected = [r["key"] for r in json.loads(values["recipe_matrix"])["include"]]
@@ -2445,6 +2455,18 @@ def test_accuracy_nightly_routes_selected_models(
         check=True,
     )
     assert validated.read_text().splitlines()[0] == f"recipe_matrix={payload}"
+
+
+def test_pr_nightly_allows_time_for_the_mount_probe():
+    job = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]
+    probe = next(step for step in job["steps"] if step.get("id") == "mount-probe")
+    scheduled_budget = expression(
+        job["timeout-minutes"], {"inputs.selected_matrix": ""}
+    )
+    pr_budget = expression(job["timeout-minutes"], {"inputs.selected_matrix": "matrix"})
+    assert scheduled_budget == 350
+    assert pr_budget >= scheduled_budget + probe["with"]["timeout_minutes"]
+    assert "execution_timeout_minutes" not in probe["with"]
 
 
 @pytest.mark.parametrize(
@@ -4689,7 +4711,7 @@ def test_isolated_self_hosted_checkouts_clean_up_on_job_exit():
         ),
         ("_ppu-recipe-model-sanity.yaml", "sanity"): (
             "runtime",
-            ("source_rel", "trusted_rel"),
+            ("trusted_rel", "source_rel"),
         ),
         ("_ppu-upstream-reuse.yaml", "upstream-reuse"): (
             "runtime",
@@ -6370,7 +6392,10 @@ def test_nightly_image_repo_neutralization_and_skipped_worker_retention(tmp_path
     )
 
 
-def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
+@pytest.mark.parametrize("pr_candidate", ["true", "false"])
+def test_nightly_recipe_runtime_step_masks_all_private_directories(
+    tmp_path, pr_candidate
+):
     steps = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]["steps"]
     runtime = next(s for s in steps if s.get("id") == "runtime")
     ws = tmp_path / "workspace"
@@ -6387,6 +6412,7 @@ def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
             "RUNNER_TEMP": str(runner_tmp),
             "GITHUB_OUTPUT": str(gh_out),
             "GITHUB_RUN_ID": "91234",
+            "PR_CANDIDATE": pr_candidate,
             "GITHUB_RUN_ATTEMPT": "2",
             "BUILD_RUN_ID": "91234",
             "PR_MODE": "false",
@@ -6419,6 +6445,16 @@ def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
     ):
         assert outputs[key] in masked, f"missing ::add-mask:: for {key}"
 
+    assert runtime["env"]["PR_CANDIDATE"] == "${{ inputs.selected_matrix != '' }}"
+    if pr_candidate == "true":
+        probe_logs = Path(outputs["mount_log_dir"])
+        recipe_logs = Path(outputs["log_dir"])
+        assert probe_logs != recipe_logs and probe_logs.parent == recipe_logs.parent
+        assert probe_logs.is_dir() and probe_logs.stat().st_mode & 0o777 == 0o700
+        assert str(probe_logs) in masked
+    else:
+        assert "mount_log_dir" not in outputs
+
     # The blocking file makes mkdir exit under bash -e. The mask must already
     # have been emitted before that failure, regardless of mkdir's diagnostic.
     blocked_ws = tmp_path / "blocked-workspace"
@@ -6435,6 +6471,7 @@ def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
             "RUNNER_TEMP": str(runner_tmp),
             "GITHUB_OUTPUT": str(gh_out_fail),
             "GITHUB_RUN_ID": "91234",
+            "PR_CANDIDATE": pr_candidate,
             "GITHUB_RUN_ATTEMPT": "2",
             "BUILD_RUN_ID": "91234",
             "PR_MODE": "false",
